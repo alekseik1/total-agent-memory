@@ -413,6 +413,21 @@ def test_tam_headers_prints_json_headers(tmp_path):
                                        "X-TAM-Session": "sess-9"}
 
 
+def test_remote_token_file_wins_over_env(monkeypatch, tmp_path):
+    token_file = tmp_path / ".config" / "tam" / "token"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text("file-token\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TAM_REMOTE_TOKEN", "env-token")
+    assert tam_hook._remote_token_lookup(1.0) == "file-token"
+
+
+def test_remote_token_env_used_without_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TAM_REMOTE_TOKEN", "env-token")
+    assert tam_hook._remote_token_lookup(1.0) == "env-token"
+
+
 # ── flush chunking: UTF-8 byte budget, atomic take, sweep ────────────
 
 

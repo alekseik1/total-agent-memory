@@ -1328,6 +1328,9 @@ def docker_ambient_call(command: str, call: JsonDict) -> str:
 
 REMOTE_URL_ENV = "TAM_REMOTE_URL"
 REMOTE_TOKEN_ENV = "TAM_REMOTE_TOKEN"
+# Relative to the home directory. Read before the env var so a rotated token
+# reaches every new hook process, not only sessions started after the rotation.
+REMOTE_TOKEN_FILE = Path(".config") / "tam" / "token"
 REMOTE_WRITE_TIMEOUT_SEC = 10.0
 REMOTE_BODY_LIMIT_BYTES = 256 * 1024
 # One deadline per hook process, under the hooks.json timeouts (5/15/20 s):
@@ -1369,7 +1372,7 @@ def remote_mode() -> bool:
 
 
 def remote_token(timeout: float = 5.0) -> str:
-    """Bearer token for /internal/hook: env first, then the OS secret store; cached per process."""
+    """Bearer token for /internal/hook: token file, then env, then the OS secret store; cached per process."""
     global _REMOTE_TOKEN
     if _REMOTE_TOKEN is None:
         _REMOTE_TOKEN = _remote_token_lookup(timeout)
@@ -1377,6 +1380,15 @@ def remote_token(timeout: float = 5.0) -> str:
 
 
 def _remote_token_lookup(timeout: float) -> str:
+    try:
+        from_file = (Path.home() / REMOTE_TOKEN_FILE).read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        from_file = ""
+    except OSError as exc:
+        log(f"remote token file unreadable: {exc}")
+        from_file = ""
+    if from_file:
+        return from_file
     env = os.environ.get(REMOTE_TOKEN_ENV, "").strip()
     if env:
         return env
