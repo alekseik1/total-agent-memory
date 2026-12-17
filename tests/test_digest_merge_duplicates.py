@@ -18,9 +18,8 @@ BULK_ROWS = 6000
 BULK_TIME_BUDGET_SEC = 20.0
 
 
-@pytest.fixture
-def db():
-    conn = sqlite3.connect(":memory:")
+def _connect(path):
+    conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute(
         "CREATE TABLE knowledge(id INTEGER PRIMARY KEY, type TEXT, content TEXT, project TEXT, tags TEXT, "
@@ -30,7 +29,21 @@ def db():
         "CREATE TABLE knowledge_nodes(knowledge_id INT, node_id TEXT, role TEXT, strength REAL, "
         "UNIQUE(knowledge_id, node_id, role))"
     )
+    return conn
+
+
+@pytest.fixture
+def db():
+    conn = _connect(":memory:")
     yield conn
+    conn.close()
+
+
+@pytest.fixture
+def file_db(tmp_path):
+    path = tmp_path / "memory.db"
+    conn = _connect(str(path))
+    yield conn, path
     conn.close()
 
 
@@ -155,3 +168,59 @@ def test_pairs_are_computed_outside_the_write_transaction(db, monkeypatch):
         1: ("active", None, 3), 2: ("superseded", 1, 2),
         3: ("active", None, 7), 4: ("superseded", 3, 4),
     }
+
+
+def _write_during_comparison(monkeypatch, path, sql, params):
+    """Commit `sql` from a second connection while merge_duplicates compares (like RecallTouchBuffer)."""
+    original = DigestPhase._duplicate_pairs
+
+    def concurrent(group_rows, threshold):
+        other = sqlite3.connect(str(path))
+        other.execute(sql, params)
+        other.commit()
+        other.close()
+        return original(group_rows, threshold)
+
+    monkeypatch.setattr(DigestPhase, "_duplicate_pairs", staticmethod(concurrent))
+
+
+def test_recall_touch_committed_during_comparison_is_kept(file_db, monkeypatch):
+    db, path = file_db
+    text = "The release train leaves every second Tuesday after the QA signoff"
+    _add(db, 1, text, "2026-03-02", recalls=1)
+    _add(db, 2, text, "2026-03-01", recalls=2)
+    db.commit()
+    _write_during_comparison(monkeypatch, path, "UPDATE knowledge SET recall_count=recall_count+? WHERE id=?", (5, 1))
+
+    assert DigestPhase(db).merge_duplicates() == 1
+    assert _state(db) == {1: ("active", None, 8), 2: ("superseded", 1, 2)}
+
+
+def test_duplicate_superseded_elsewhere_during_comparison_is_skipped(file_db, monkeypatch):
+    db, path = file_db
+    text = "The release train leaves every second Tuesday after the QA signoff"
+    _add(db, 1, text, "2026-03-02", recalls=1)
+    _add(db, 2, text, "2026-03-01", recalls=2)
+    _add(db, 3, "Totally different note about the cache layer size", "2026-03-01")
+    db.commit()
+    _write_during_comparison(
+        monkeypatch, path, "UPDATE knowledge SET status='superseded', superseded_by=? WHERE id=?", (3, 2)
+    )
+
+    assert DigestPhase(db).merge_duplicates() == 0
+    assert _state(db) == {1: ("active", None, 1), 2: ("superseded", 3, 2), 3: ("active", None, 0)}
+
+
+def test_keeper_superseded_elsewhere_during_comparison_is_skipped(file_db, monkeypatch):
+    db, path = file_db
+    text = "The release train leaves every second Tuesday after the QA signoff"
+    _add(db, 1, text, "2026-03-02", recalls=1)
+    _add(db, 2, text, "2026-03-01", recalls=2)
+    _add(db, 3, "Totally different note about the cache layer size", "2026-03-01")
+    db.commit()
+    _write_during_comparison(
+        monkeypatch, path, "UPDATE knowledge SET status='superseded', superseded_by=? WHERE id=?", (3, 1)
+    )
+
+    assert DigestPhase(db).merge_duplicates() == 0
+    assert _state(db) == {1: ("superseded", 3, 1), 2: ("active", None, 2), 3: ("active", None, 0)}

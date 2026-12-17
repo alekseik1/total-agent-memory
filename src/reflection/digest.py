@@ -191,8 +191,8 @@ class DigestPhase:
         merged = 0
         for group_rows, pairs in group_pairs:
             for keep_idx, remove_idx in pairs:
-                self._supersede_duplicate(group_rows[keep_idx], group_rows[remove_idx])
-                merged += 1
+                if self._supersede_duplicate(group_rows[keep_idx], group_rows[remove_idx]):
+                    merged += 1
 
         if merged > 0:
             self.db.commit()
@@ -237,23 +237,29 @@ class DigestPhase:
                     removed.add(other)
         return pairs
 
-    def _supersede_duplicate(self, keep: dict, remove: dict) -> None:
-        self.db.execute(
+    def _supersede_duplicate(self, keep: dict, remove: dict) -> bool:
+        # The snapshot is stale by now: other writers commit while pairs are computed.
+        cur = self.db.execute(
             """UPDATE knowledge
                SET status = 'superseded',
                    superseded_by = ?
-               WHERE id = ?""",
-            (keep["id"], remove["id"]),
+               WHERE id = ? AND status = 'active'
+                 AND EXISTS (SELECT 1 FROM knowledge WHERE id = ? AND status = 'active')""",
+            (keep["id"], remove["id"], keep["id"]),
         )
+        if cur.rowcount == 0:
+            return False
         # Records the removed one had superseded now point at the live survivor.
         self.db.execute(
             "UPDATE knowledge SET superseded_by = ? WHERE superseded_by = ? AND status = 'superseded'",
             (keep["id"], remove["id"]),
         )
-        keep["recall_count"] = (keep["recall_count"] or 0) + (remove["recall_count"] or 0)
         self.db.execute(
-            "UPDATE knowledge SET recall_count = ? WHERE id = ?",
-            (keep["recall_count"], keep["id"]),
+            """UPDATE knowledge
+               SET recall_count = COALESCE(recall_count, 0)
+                   + (SELECT COALESCE(recall_count, 0) FROM knowledge WHERE id = ?)
+               WHERE id = ?""",
+            (remove["id"], keep["id"]),
         )
         self.db.execute(
             """INSERT OR IGNORE INTO knowledge_nodes (knowledge_id, node_id, role, strength)
@@ -261,6 +267,7 @@ class DigestPhase:
                FROM knowledge_nodes WHERE knowledge_id = ?""",
             (keep["id"], remove["id"]),
         )
+        return True
 
     def apply_intelligent_decay(self) -> dict:
         """
