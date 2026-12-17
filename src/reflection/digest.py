@@ -194,8 +194,9 @@ class DigestPhase:
                 if self._supersede_duplicate(group_rows[keep_idx], group_rows[remove_idx]):
                     merged += 1
 
+        if any(pairs for _, pairs in group_pairs):
+            self.db.commit()  # skipped pairs still opened a write transaction
         if merged > 0:
-            self.db.commit()
             LOG(f"Merged {merged} duplicate knowledge records")
 
         return merged
