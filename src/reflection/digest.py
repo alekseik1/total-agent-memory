@@ -182,9 +182,15 @@ class DigestPhase:
             key = (row["project"] or "general", row["type"])
             groups.setdefault(key, []).append(dict(row))
 
+        # All comparisons run before the first UPDATE: sqlite3 opens the write
+        # transaction there and holds the lock until commit.
+        group_pairs = [
+            (group_rows, self._duplicate_pairs(group_rows, threshold))
+            for group_rows in groups.values()
+        ]
         merged = 0
-        for group_rows in groups.values():
-            for keep_idx, remove_idx in self._duplicate_pairs(group_rows, threshold):
+        for group_rows, pairs in group_pairs:
+            for keep_idx, remove_idx in pairs:
                 self._supersede_duplicate(group_rows[keep_idx], group_rows[remove_idx])
                 merged += 1
 

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import config
 from llm_provider import make_provider
-from memory_systems.episode_store import EpisodeStore
+from memory_systems.episode_store import _VALID_OUTCOMES, EpisodeStore
 from memory_systems.self_model import SelfModel
 from memory_systems.signals import SignalExtractor
 from paths import memory_dir
@@ -334,6 +334,8 @@ def capture_episode(
     if not narrative_data:
         LOG("Configured LLM unavailable, using heuristic narrative")
         narrative_data = generate_narrative_heuristic(messages, signals, project)
+    if narrative_data.get("outcome", "routine") not in _VALID_OUTCOMES:
+        narrative_data["outcome"] = se.estimate_outcome(signals)
 
     # Extract concepts
     concepts = extract_concepts_from_session(messages, project)

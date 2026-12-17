@@ -1,5 +1,7 @@
 """Tests for Episode Store — episodic memory management."""
 
+import sqlite3
+
 import pytest
 
 
@@ -162,3 +164,32 @@ class TestEpisodeStore:
         assert ep["key_insight"] == "gRPC is faster for inter-service communication"
         assert ep["frustration_signals"] == 2
         assert ep["duration_minutes"] == 45
+
+
+def test_capture_replaces_llm_outcome_outside_valid_set(tmp_path, monkeypatch):
+    import auto_episode_capture
+    from base_schema import apply_full_schema
+    from memory_systems.episode_store import _VALID_OUTCOMES
+
+    db_path = tmp_path / "memory.db"
+    conn = sqlite3.connect(db_path)
+    apply_full_schema(conn)
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(
+        auto_episode_capture, "generate_narrative_ollama",
+        lambda messages, project: {"narrative": "x", "outcome": "success"},
+    )
+    messages = [
+        {"role": "user", "text": "Fix the flaky docker test"},
+        {"role": "assistant", "text": "Patched the docker fixture"},
+        {"role": "user", "text": "Thanks, it works now"},
+    ]
+
+    auto_episode_capture.capture_episode("sess-outcome", str(db_path), project="p", messages=messages)
+
+    conn = sqlite3.connect(db_path)
+    rows = conn.execute("SELECT outcome FROM episodes WHERE session_id = 'sess-outcome'").fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0][0] in _VALID_OUTCOMES

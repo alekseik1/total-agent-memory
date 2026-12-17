@@ -23,12 +23,12 @@ import json
 import logging
 import math
 import re
+import threading
 import uuid
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
 from typing import Any, Literal, Protocol
 
 import snowballstemmer
@@ -150,9 +150,15 @@ _CLAUSE_END = re.compile(
 )
 
 
-@lru_cache(maxsize=1)
+_STEMMERS = threading.local()
+
+
 def _english_stemmer() -> snowballstemmer.stemmer:
-    return snowballstemmer.stemmer("english")
+    """One stemmer per thread: `stemWord` mutates the instance."""
+    stemmer = getattr(_STEMMERS, "english", None)
+    if stemmer is None:
+        stemmer = _STEMMERS.english = snowballstemmer.stemmer("english")
+    return stemmer
 
 
 def _stem(word: str) -> str:

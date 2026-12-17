@@ -496,3 +496,17 @@ def test_report_includes_ratings(db, surfacer):
     seed_marks(db, rid, 1, 0)
     [entry] = surfacer.effectiveness_report().rules
     assert (entry.rated_helpful, entry.rated_unhelpful) == (3, 1)
+
+
+def test_tokenize_is_thread_safe():
+    from concurrent.futures import ThreadPoolExecutor
+
+    words = ("running deployments configured services migrations rollbacks reviewers "
+             "connections caching indexing generalization hopefully relational").split()
+    text = " ".join(words[i % len(words)] + ("s" if i % 3 else "ing") for i in range(500))
+    expected = rs.tokenize(text)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: rs.tokenize(text), range(200)))
+
+    assert all(result == expected for result in results)

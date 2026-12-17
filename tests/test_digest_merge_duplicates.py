@@ -132,3 +132,26 @@ def test_near_duplicates_with_one_typo_are_still_found(db):
     _add(db, 1, "The release train leaves every second Tuesday after the QA signoff", "2026-03-02")
     _add(db, 2, "The release train leaves every second Tuesday after the QA sign off", "2026-03-01")
     assert DigestPhase(db).merge_duplicates() == 1
+
+
+def test_pairs_are_computed_outside_the_write_transaction(db, monkeypatch):
+    _add(db, 1, "The release train leaves every second Tuesday after the QA signoff", "2026-03-02", recalls=1)
+    _add(db, 2, "The release train leaves every second Tuesday after the QA signoff", "2026-03-01", recalls=2)
+    _add(db, 3, "Staging deploys need a green smoke suite before promotion", "2026-03-02", project="q", recalls=3)
+    _add(db, 4, "Staging deploys need a green smoke suite before promotion", "2026-03-01", project="q", recalls=4)
+    db.commit()
+    seen = []
+    original = DigestPhase._duplicate_pairs
+
+    def recording(group_rows, threshold):
+        seen.append(db.in_transaction)
+        return original(group_rows, threshold)
+
+    monkeypatch.setattr(DigestPhase, "_duplicate_pairs", staticmethod(recording))
+
+    assert DigestPhase(db).merge_duplicates() == 2
+    assert seen == [False, False]
+    assert _state(db) == {
+        1: ("active", None, 3), 2: ("superseded", 1, 2),
+        3: ("active", None, 7), 4: ("superseded", 3, 4),
+    }
