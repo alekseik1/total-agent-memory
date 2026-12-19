@@ -212,7 +212,7 @@ class SynthesizePhase:
         # A disk-spillable temporary relation avoids holding the entire graph
         # in Python or doing one evidence intersection query per stored edge.
         self.db.execute("SAVEPOINT cooccurrence_update")
-        existing = candidates = None
+        existing = candidates = updates = inserts = None
         try:
             self.db.execute("""CREATE TEMP TABLE cooccurrence_support AS
                 SELECT kn1.node_id AS node_a, kn2.node_id AS node_b,
@@ -228,6 +228,15 @@ class SynthesizePhase:
                 GROUP BY kn1.node_id, kn2.node_id""", (cutoff,))
             self.db.execute("""CREATE UNIQUE INDEX cooccurrence_support_pair
                 ON cooccurrence_support(node_a, node_b)""")
+
+            # TEMP writes do not reserve the main database writer. Complete
+            # the expensive scans before applying even the first changed edge.
+            self.db.execute("""CREATE TEMP TABLE cooccurrence_updates
+                (context TEXT, weight REAL, reinforced INTEGER, newest TEXT,
+                 increment INTEGER, id TEXT)""")
+            self.db.execute("""CREATE TEMP TABLE cooccurrence_inserts
+                (id TEXT, source_id TEXT, target_id TEXT, weight REAL,
+                 context TEXT, created_at TEXT)""")
 
             def provenance(row):
                 ids = sorted(int(value) for value in (row["evidence"] or "").split(",") if value)
@@ -267,9 +276,7 @@ class SynthesizePhase:
                 # increases can raise the support floor once, independent of
                 # how often reflection runs.
                 reinforced = owned and weight > row["weight"]
-                self.db.execute("""UPDATE graph_edges SET context = ?, weight = ?,
-                    last_reinforced_at = CASE WHEN ? THEN ? ELSE last_reinforced_at END,
-                    reinforcement_count = reinforcement_count + ? WHERE id = ?""",
+                self.db.execute("INSERT INTO cooccurrence_updates VALUES (?, ?, ?, ?, ?, ?)",
                     (context, weight, reinforced, row["newest"], int(reinforced), row["id"]))
                 modified += 1
 
@@ -292,12 +299,20 @@ class SynthesizePhase:
                      (source_id = ? AND target_id = ?)) LIMIT 1""", (a, b, b, a)).fetchone()
                 if present:
                     continue
-                self.db.execute("""INSERT INTO graph_edges
-                    (id, source_id, target_id, relation_type, weight, context, created_at)
-                    VALUES (?, ?, ?, 'mentioned_with', ?, ?, ?)""",
+                self.db.execute("INSERT INTO cooccurrence_inserts VALUES (?, ?, ?, ?, ?, ?)",
                     (_new_id(), a, b, min(0.3 + 0.1 * row["support"], 3.0),
                      provenance(row), _now()))
                 modified += 1
+            updates = self.db.execute("SELECT * FROM cooccurrence_updates")
+            for row in updates:
+                self.db.execute("""UPDATE graph_edges SET context = ?, weight = ?,
+                    last_reinforced_at = CASE WHEN ? THEN ? ELSE last_reinforced_at END,
+                    reinforcement_count = reinforcement_count + ? WHERE id = ?""", tuple(row))
+            inserts = self.db.execute("SELECT * FROM cooccurrence_inserts")
+            for row in inserts:
+                self.db.execute("""INSERT INTO graph_edges
+                    (id, source_id, target_id, relation_type, weight, context, created_at)
+                    VALUES (?, ?, ?, 'mentioned_with', ?, ?, ?)""", tuple(row))
             self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
         except Exception as exc:
             self.db.execute("ROLLBACK TO SAVEPOINT cooccurrence_update")
@@ -309,10 +324,12 @@ class SynthesizePhase:
                 return 0
             raise
         finally:
-            for cursor in (existing, candidates):
+            for cursor in (existing, candidates, updates, inserts):
                 if cursor is not None:
                     cursor.close()
             self.db.execute("DROP TABLE IF EXISTS cooccurrence_support")
+            self.db.execute("DROP TABLE IF EXISTS cooccurrence_updates")
+            self.db.execute("DROP TABLE IF EXISTS cooccurrence_inserts")
         if modified:
             self.db.commit()
             LOG(f"Refreshed/created {modified} co-occurrence edges")

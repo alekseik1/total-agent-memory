@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 import pytest
 
 from reflection.synthesize import SynthesizePhase
+from reflection.digest import DigestPhase
 
 
 @pytest.fixture
@@ -227,3 +228,110 @@ def test_concurrent_wal_writer_defers_stale_snapshot(graph, tmp_path, capsys):
     finally:
         stale.close()
         newer.close()
+
+
+@pytest.fixture
+def wal_graph(graph, tmp_path):
+    path = tmp_path / "planning.db"
+    db = sqlite3.connect(path)
+    graph.backup(db)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript("""
+        CREATE TABLE graph_nodes(id TEXT PRIMARY KEY, status TEXT, mention_count INTEGER);
+        CREATE TABLE peer_probe(value TEXT);
+    """)
+    peer = sqlite3.connect(path, timeout=0.01)
+    yield db, peer
+    db.close()
+    peer.close()
+
+
+def test_existing_edge_scan_allows_peer_write_before_applying_changes(wal_graph):
+    db, peer = wal_graph
+    evidence(db, ["a", "b"])
+    db.execute("INSERT INTO graph_edges VALUES ('early','a','b','mentioned_with',0.5,'Co-occurred in 3 knowledge records','old','old',0)")
+    db.execute("INSERT INTO graph_edges VALUES ('late','c','d','mentioned_with',0.5,'Co-occurred in 0 knowledge records','old','old',0)")
+    db.commit()
+    observed = []
+
+    def row_factory(cursor, values):
+        row = sqlite3.Row(cursor, values)
+        if cursor.description[0][0] == "id" and row["id"] == "late" and not observed:
+            try:
+                peer.execute("INSERT INTO peer_probe VALUES ('during existing scan')")
+                peer.commit()
+                observed.append("written")
+            except sqlite3.OperationalError:
+                observed.append("locked")
+                peer.rollback()
+        return row
+
+    before = snapshot(db)
+    db.row_factory = row_factory
+    try:
+        assert SynthesizePhase(db).strengthen_cooccurrences() == 0
+        assert observed == ["written"]
+        assert snapshot(db) == before
+        assert not db.in_transaction
+    finally:
+        db.row_factory = sqlite3.Row
+
+
+@pytest.mark.parametrize("orphan_status", ["archived", "active"])
+def test_orphan_scan_allows_peer_write_and_preserves_new_links(wal_graph, orphan_status):
+    db, peer = wal_graph
+    db.executemany("INSERT INTO graph_nodes VALUES (?, 'active', 1)", [(str(n),) for n in range(1000)])
+    db.executemany("INSERT INTO graph_edges(id,source_id,target_id,weight) VALUES (?,?,?,1)",
+                   [(str(n), str(n), str(n + 1)) for n in range(999)])
+    db.execute("INSERT INTO graph_nodes VALUES ('orphan',?,1)", (orphan_status,))
+    db.commit()
+    observed = []
+
+    def during_scan():
+        if not observed:
+            try:
+                peer.execute("INSERT INTO knowledge_nodes VALUES (1,'orphan')")
+                peer.commit()
+                observed.append("written")
+            except sqlite3.OperationalError:
+                peer.rollback()
+                observed.append("locked")
+        return 0
+
+    db.set_progress_handler(during_scan, 500)
+    try:
+        assert DigestPhase(db).cleanup_orphan_nodes() == 0
+    finally:
+        db.set_progress_handler(None, 0)
+    assert observed == ["written"]
+    assert db.execute("SELECT COUNT(*) FROM graph_nodes").fetchone()[0] == 1001
+    assert not db.in_transaction
+
+
+def test_orphan_cleanup_keeps_existing_selection_policy(wal_graph):
+    db, peer = wal_graph
+    db.executemany("INSERT INTO graph_nodes VALUES (?,?,?)", [
+        ("orphan", "active", 1), ("popular", "active", 2),
+        ("inactive", "archived", 1), ("linked", "active", 1),
+    ])
+    db.execute("INSERT INTO knowledge_nodes VALUES (1,'linked')")
+    db.commit()
+    assert DigestPhase(db).cleanup_orphan_nodes() == 1
+    assert peer.execute("SELECT id FROM graph_nodes ORDER BY id").fetchall() == [
+        ("inactive",), ("linked",), ("popular",),
+    ]
+
+
+def test_orphan_cleanup_failure_rolls_back_and_releases_transaction(wal_graph):
+    db, peer = wal_graph
+    db.execute("INSERT INTO graph_nodes VALUES ('orphan','active',1)")
+    db.execute("""CREATE TRIGGER fail_orphan BEFORE DELETE ON graph_nodes
+        BEGIN SELECT RAISE(ABORT,'cleanup failure'); END""")
+    db.commit()
+    with pytest.raises(sqlite3.IntegrityError, match="cleanup failure"):
+        DigestPhase(db).cleanup_orphan_nodes()
+    assert not db.in_transaction
+    assert db.execute("SELECT COUNT(*) FROM sqlite_temp_master").fetchone()[0] == 0
+    peer.execute("INSERT INTO peer_probe VALUES ('after failed cleanup')")
+    peer.commit()

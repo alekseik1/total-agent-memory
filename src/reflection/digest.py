@@ -525,21 +525,37 @@ class DigestPhase:
 
     def cleanup_orphan_nodes(self) -> int:
         """Remove graph nodes with no edges and no knowledge links."""
-        cursor = self.db.execute(
-            """DELETE FROM graph_nodes
-               WHERE id NOT IN (
-                   SELECT DISTINCT source_id FROM graph_edges
-                   UNION
-                   SELECT DISTINCT target_id FROM graph_edges
-               )
-               AND id NOT IN (
-                   SELECT DISTINCT node_id FROM knowledge_nodes
-               )
-               AND status = 'active'
-               AND mention_count <= 1"""
-        )
+        self.db.execute("SAVEPOINT orphan_cleanup")
+        try:
+            # DELETE reserves the writer before evaluating its predicate.
+            # Collect candidates under a read snapshot so a no-op stays read-only.
+            self.db.execute("""CREATE TEMP TABLE orphan_candidates AS
+                SELECT id FROM graph_nodes
+                WHERE id NOT IN (
+                    SELECT DISTINCT source_id FROM graph_edges
+                    UNION
+                    SELECT DISTINCT target_id FROM graph_edges
+                )
+                AND id NOT IN (SELECT DISTINCT node_id FROM knowledge_nodes)
+                AND status = 'active' AND mention_count <= 1""")
+            count = self.db.execute("SELECT COUNT(*) FROM orphan_candidates").fetchone()[0]
+            if count:
+                cursor = self.db.execute(
+                    "DELETE FROM graph_nodes WHERE id IN (SELECT id FROM orphan_candidates)"
+                )
+                count = cursor.rowcount
+            self.db.execute("RELEASE SAVEPOINT orphan_cleanup")
+        except Exception as exc:
+            self.db.execute("ROLLBACK TO SAVEPOINT orphan_cleanup")
+            self.db.execute("RELEASE SAVEPOINT orphan_cleanup")
+            if (isinstance(exc, sqlite3.OperationalError)
+                    and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY):
+                LOG("Orphan cleanup deferred due concurrent database change")
+                return 0
+            raise
+        finally:
+            self.db.execute("DROP TABLE IF EXISTS orphan_candidates")
         self.db.commit()
-        count = cursor.rowcount
         if count > 0:
             LOG(f"Removed {count} orphan graph nodes")
         return count
