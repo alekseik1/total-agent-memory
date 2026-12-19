@@ -51,7 +51,7 @@ def test_unchanged_evidence_is_byte_stable(graph):
 
 
 def test_new_support_credited_once_and_expiry_refreshes_without_weakening(graph):
-    ids = evidence(graph, ["a", "b"])
+    evidence(graph, ["a", "b"])
     writer = SynthesizePhase(graph)
     writer.strengthen_cooccurrences()
     evidence(graph, ["a", "b"], count=1)
@@ -92,10 +92,10 @@ def test_cap_both_endpoints_and_deterministic_ties(graph):
     pairs = [(r[0],r[1]) for r in graph.execute("SELECT source_id,target_id FROM graph_edges ORDER BY source_id")]
     assert pairs == [("a","b"),("c","d"),("e","f")]
     before = set(pairs)
-    writer.strengthen_cooccurrences(max_new_pairs_per_node=1)
+    assert writer.strengthen_cooccurrences(max_new_pairs_per_node=1) == 0
     after = {(r[0],r[1]) for r in graph.execute("SELECT source_id,target_id FROM graph_edges")}
     added = after - before
-    assert len(added) <= 3
+    assert len(added) == 0
     assert all(sum(n in pair for pair in added) <= 1 for n in "abcdef")
 
 
@@ -179,3 +179,51 @@ def test_legacy_low_weight_shrinking_support_does_not_reinforce(graph):
     assert row["last_reinforced_at"] == "old"
     assert row["reinforcement_count"] == 20
     assert json.loads(row["context"])["support"] == 9
+
+
+def test_cognitive_action_context_and_telemetry_are_preserved(graph):
+    evidence(graph, ["a","b"],count=10)
+    graph.execute("INSERT INTO graph_edges VALUES ('cognitive','a','b','mentioned_with',0.4,'Co-occurred in successful action','old','old',20)")
+    before = snapshot(graph)
+    assert SynthesizePhase(graph).strengthen_cooccurrences() == 0
+    assert snapshot(graph) == before
+
+
+def test_concurrent_wal_writer_defers_stale_snapshot(graph, tmp_path, capsys):
+    evidence(graph, ["a", "b"], count=2)
+    graph.execute("INSERT INTO graph_edges VALUES ('edge','a','b','mentioned_with',0.5,'Co-occurred in 2 knowledge records','old','old',0)")
+    SynthesizePhase(graph).strengthen_cooccurrences()
+    path = tmp_path / "concurrent.db"
+    initial = sqlite3.connect(path)
+    graph.backup(initial)
+    initial.execute("PRAGMA journal_mode=WAL")
+    initial.close()
+    newer = sqlite3.connect(path)
+    newer.row_factory = sqlite3.Row
+
+    class Interleaved(sqlite3.Connection):
+        injected = False
+
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if sql.startswith("CREATE TEMP TABLE cooccurrence_support") and not self.injected:
+                self.injected = True
+                evidence(newer, ["a", "b"], count=2)
+                assert SynthesizePhase(newer).strengthen_cooccurrences() == 1
+            return cursor
+
+    stale = sqlite3.connect(path, factory=Interleaved)
+    stale.row_factory = sqlite3.Row
+    evidence(stale, ["a", "b"], count=1)
+    try:
+        assert SynthesizePhase(stale).strengthen_cooccurrences() == 0
+        row = stale.execute("SELECT * FROM graph_edges").fetchone()
+        assert json.loads(row["context"])["support"] == 5
+        assert row["weight"] == pytest.approx(0.8)
+        assert row["reinforcement_count"] == 1
+        assert stale.execute("SELECT COUNT(*) FROM sqlite_temp_master WHERE name='cooccurrence_support'").fetchone()[0] == 0
+        assert "deferred due concurrent database change" in capsys.readouterr().err
+        assert SynthesizePhase(stale).strengthen_cooccurrences() == 0
+    finally:
+        stale.close()
+        newer.close()

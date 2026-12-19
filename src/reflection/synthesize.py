@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 import uuid
@@ -191,11 +192,16 @@ class SynthesizePhase:
     ) -> int:
         """Refresh co-occurrence evidence and create bounded new pairs.
 
-        A node gains at most ``max_new_pairs_per_node`` pairs per invocation,
-        strongest support first. Existing pairs bypass the cap. Weight is a
-        monotone support-derived floor, preserving historical weights without
+        Each node admits at most ``max_new_pairs_per_node`` supported pairs,
+        strongest support first. Existing pairs consume admission slots, so
+        unchanged evidence never creates another batch. Evidence updates for
+        existing pairs bypass admission. Weight is a monotone support-derived
+        floor, preserving historical weights without
         repeatedly crediting unchanged evidence. Expired support updates only
-        provenance; it never prunes or weakens an edge.
+        provenance; it never prunes or weakens an edge. A read snapshot guards
+        evidence through commit. Concurrent writes can defer the entire pass
+        until its next scheduled run; a continuously busy database may delay
+        synthesis, without reserving the main writer lock during the scan.
         """
         if days < 0 or min_count < 1 or max_new_pairs_per_node < 0:
             raise ValueError("days/cap must be nonnegative and min_count positive")
@@ -205,24 +211,24 @@ class SynthesizePhase:
         modified = 0
         # A disk-spillable temporary relation avoids holding the entire graph
         # in Python or doing one evidence intersection query per stored edge.
-        self.db.execute("""CREATE TEMP TABLE cooccurrence_support AS
-            SELECT kn1.node_id AS node_a, kn2.node_id AS node_b,
-                   COUNT(DISTINCT k.id) AS support,
-                   GROUP_CONCAT(DISTINCT k.id) AS evidence,
-                   MAX(k.created_at) AS newest
-            FROM knowledge_nodes kn1
-            JOIN knowledge_nodes kn2
-              ON kn1.knowledge_id = kn2.knowledge_id
-             AND kn1.node_id < kn2.node_id
-            JOIN knowledge k ON kn1.knowledge_id = k.id
-            WHERE k.created_at >= ? AND k.status = 'active'
-            GROUP BY kn1.node_id, kn2.node_id""", (cutoff,))
-        self.db.execute("""CREATE UNIQUE INDEX cooccurrence_support_pair
-            ON cooccurrence_support(node_a, node_b)""")
-
         self.db.execute("SAVEPOINT cooccurrence_update")
         existing = candidates = None
         try:
+            self.db.execute("""CREATE TEMP TABLE cooccurrence_support AS
+                SELECT kn1.node_id AS node_a, kn2.node_id AS node_b,
+                       COUNT(DISTINCT k.id) AS support,
+                       GROUP_CONCAT(DISTINCT k.id) AS evidence,
+                       MAX(k.created_at) AS newest
+                FROM knowledge_nodes kn1
+                JOIN knowledge_nodes kn2
+                  ON kn1.knowledge_id = kn2.knowledge_id
+                 AND kn1.node_id < kn2.node_id
+                JOIN knowledge k ON kn1.knowledge_id = k.id
+                WHERE k.created_at >= ? AND k.status = 'active'
+                GROUP BY kn1.node_id, kn2.node_id""", (cutoff,))
+            self.db.execute("""CREATE UNIQUE INDEX cooccurrence_support_pair
+                ON cooccurrence_support(node_a, node_b)""")
+
             def provenance(row):
                 ids = sorted(int(value) for value in (row["evidence"] or "").split(",") if value)
                 return json.dumps({
@@ -244,7 +250,9 @@ class SynthesizePhase:
             for row in existing:
                 old = _parse_json(row["context"], {})
                 owned = isinstance(old, dict) and old.get("writer") == "cooccurrence"
-                if not owned and not (row["context"] or "").startswith("Co-occurred in "):
+                legacy = re.fullmatch(r"Co-occurred in [0-9]+ knowledge records",
+                                      row["context"] or "")
+                if not owned and not legacy:
                     continue
                 context = provenance(row)
                 if row["context"] == context:
@@ -266,35 +274,45 @@ class SynthesizePhase:
                 modified += 1
 
             fanout: dict[str, int] = defaultdict(int)
+            # Admission consumes both endpoint slots even for existing pairs.
+            # The same evidence therefore selects the same bounded pair set
+            # on every run, rather than gradually filling the whole clique.
             candidates = self.db.execute("""SELECT s.* FROM cooccurrence_support s
-                WHERE s.support >= ? AND NOT EXISTS (
-                    SELECT 1 FROM graph_edges e
-                    WHERE e.relation_type = 'mentioned_with' AND
-                    ((e.source_id = s.node_a AND e.target_id = s.node_b) OR
-                     (e.source_id = s.node_b AND e.target_id = s.node_a)))
+                WHERE s.support >= ?
                 ORDER BY s.support DESC, s.node_a, s.node_b""", (min_count,)) if max_new_pairs_per_node else None
             for row in candidates or ():
                 a, b = row["node_a"], row["node_b"]
                 if fanout[a] >= max_new_pairs_per_node or fanout[b] >= max_new_pairs_per_node:
+                    continue
+                fanout[a] += 1
+                fanout[b] += 1
+                present = self.db.execute("""SELECT 1 FROM graph_edges
+                    WHERE relation_type = 'mentioned_with' AND
+                    ((source_id = ? AND target_id = ?) OR
+                     (source_id = ? AND target_id = ?)) LIMIT 1""", (a, b, b, a)).fetchone()
+                if present:
                     continue
                 self.db.execute("""INSERT INTO graph_edges
                     (id, source_id, target_id, relation_type, weight, context, created_at)
                     VALUES (?, ?, ?, 'mentioned_with', ?, ?, ?)""",
                     (_new_id(), a, b, min(0.3 + 0.1 * row["support"], 3.0),
                      provenance(row), _now()))
-                fanout[a] += 1
-                fanout[b] += 1
                 modified += 1
             self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
-        except Exception:
+        except Exception as exc:
             self.db.execute("ROLLBACK TO SAVEPOINT cooccurrence_update")
             self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
+            if (isinstance(exc, sqlite3.OperationalError)
+                    and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY):
+                LOG("Co-occurrence synthesis deferred due concurrent database change; "
+                    "retry on next scheduled run")
+                return 0
             raise
         finally:
             for cursor in (existing, candidates):
                 if cursor is not None:
                     cursor.close()
-            self.db.execute("DROP TABLE cooccurrence_support")
+            self.db.execute("DROP TABLE IF EXISTS cooccurrence_support")
         if modified:
             self.db.commit()
             LOG(f"Refreshed/created {modified} co-occurrence edges")

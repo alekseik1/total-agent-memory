@@ -143,6 +143,16 @@ full text with `self_rules(action="get", ids=[...])` in batches of at most 50 ID
 The response lists loaded pins in `pinned_rule_ids`. Unranked loading and ambient
 lexical reminders retain their existing behavior.
 
+Reflection co-occurrence synthesis admits a deterministic set of pairs by support,
+then node IDs, with at most 10 admitted pairs per endpoint per run. Existing pairs
+consume admission slots, so unchanged evidence cannot add another batch on retry;
+all existing writer-owned pairs still receive support/provenance refreshes. Stored
+weights and edges are preserved when evidence expires. The first refresh adds
+compact evidence metadata and can increase database size once. If another writer
+invalidates the SQLite snapshot, the whole pass rolls back and defers to the next
+scheduled run; continuous writes can delay synthesis, without holding a write lock
+through the evidence scan.
+
 > CPU-only / WSL hosts: if Ollama keeps timing out, lower `MEMORY_TRIPLE_MAX_PREDICT` before raising timeouts. `install-codex.sh` writes conservative defaults automatically. **For 30-40s save latency on WSL2 → set `MEMORY_ASYNC_ENRICHMENT=true`** — see below.
 
 Full config: see [`src/config.py`](../src/config.py).
