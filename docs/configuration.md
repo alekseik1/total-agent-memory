@@ -128,7 +128,20 @@ Hint hooks, read from the environment only:
 | `MEMORY_ENRICH_BATCH` | `5` | Rows claimed per tick (clamp `1..50`) |
 | `MEMORY_ENRICH_MAX_ATTEMPTS` | `3` | Retries before flipping a row to `failed` |
 | `MEMORY_ENRICH_STALE_AFTER_SEC` | `60` | Seconds before a `processing` row is reclaimed (worker crash recovery) |
-| `MEMORY_RULES_LIMIT` | _unset → no cap_ | Cap on rules returned by `self_rules_context` (overridable per-call via `limit`). Only rules actually returned get `shown_count`/`last_fired` bumped, which feeds the `self_patterns` `rule_effectiveness` report - narrowing this also narrows that telemetry. A truncated response carries `rules_index` (id/priority/category/head of every omitted rule) plus a `hint`; fetch their full text with `self_rules(action="get", ids=[...])`. |
+| `MEMORY_RULES_LIMIT` | _unset → no cap_ | Cap on unranked rules returned by `self_rules_context` (overridable per-call via `limit`). Only rules actually returned get `shown_count`/`last_fired` bumped, which feeds the `self_patterns` `rule_effectiveness` report - narrowing this also narrows that telemetry. A truncated response carries `rules_index` (id/priority/category/head of every omitted rule) plus a `hint`; fetch their full text with `self_rules(action="get", ids=[...])`. |
+
+Ranked `self_rules_context(query=...)` defaults to 10 full rules and caps requested
+limits at 50. Within the existing scope and phase filters, global rules at priority
+10 or higher are universal pins: they load first regardless of query words or
+ranking damping, using slots within that limit and overflowing a positive limit
+when necessary. For example, 12 pins with `limit=10` return all 12 pins. This can
+increase tokens per load; pinning is a completeness policy, not a token saving.
+`limit=0` returns inventory only, including pins, without exposure telemetry.
+`total_matched` counts every applicable rule; every omitted rule, including lexical
+nonmatches, appears in `rules_index`. Those obligations still apply: fetch their
+full text with `self_rules(action="get", ids=[...])` in batches of at most 50 IDs.
+The response lists loaded pins in `pinned_rule_ids`. Unranked loading and ambient
+lexical reminders retain their existing behavior.
 
 > CPU-only / WSL hosts: if Ollama keeps timing out, lower `MEMORY_TRIPLE_MAX_PREDICT` before raising timeouts. `install-codex.sh` writes conservative defaults automatically. **For 30-40s save latency on WSL2 → set `MEMORY_ASYNC_ENRICHMENT=true`** — see below.
 

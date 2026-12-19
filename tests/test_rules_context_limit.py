@@ -566,3 +566,103 @@ def test_query_path_load_sets_last_fired_and_shows_once(store):
         assert row["fire_count"] == 0
         assert (row["shown_count"] or 0) == (1 if rid in returned else 0)
         assert (row["last_fired"] is not None) == (rid in returned)
+
+
+def test_ranked_inventory_includes_nonmatches_and_fetches_full_text(store):
+    matched = _add_rule(store, "Run pytest before publishing")
+    unmatched = _add_rule(store, "Preserve the owner's prose style")
+
+    out = store.get_rules_for_context(project="myproj", query="pytest", limit=1)
+
+    assert [r["id"] for r in out["rules"]] == [matched]
+    assert out["total_matched"] == 2
+    assert [r["id"] for r in out["rules_index"]] == [unmatched]
+    row = store.db.execute("SELECT shown_count, last_fired FROM rules WHERE id=?", (unmatched,)).fetchone()
+    assert (row["shown_count"] or 0, row["last_fired"]) == (0, None)
+    fetched = store.manage_rule("sess-limit-test", "get", ids=[unmatched])
+    assert fetched["returned_ids"] == [unmatched]
+    assert fetched["rules"][0]["content"] == "Preserve the owner's prose style"
+
+
+@pytest.mark.parametrize("limit", [None, 1, 0, 100])
+def test_ranked_universal_pins_and_inventory_respect_scope_phase_and_limits(store, limit):
+    pinned = [_add_rule(store, f"unrelated obligation {i}", scope="global", priority=10)
+              for i in range(12)]
+    match = _add_rule(store, "pytest", priority=9)
+    project_critical = _add_rule(store, "project requirement", priority=10)
+    global_lower = _add_rule(store, "global convention", scope="global", priority=9)
+    category = _add_rule(store, "pytest category", scope="category:testing")
+    excluded = [
+        _add_rule(store, "pytest foreign", scope="project:foreign", priority=10),
+        _add_rule(store, "pytest planning", scope="global", priority=10, tags=["phase:plan"]),
+        _add_rule(store, "pytest retired", scope="global", priority=10),
+    ]
+    store.db.execute("UPDATE rules SET status='retired' WHERE id=?", (excluded[-1],))
+    store.db.execute("UPDATE rules SET shown_count=100 WHERE id IN (%s)" % ",".join("?" * len(pinned)), pinned)
+    store.db.commit()
+
+    out = store.get_rules_for_context(project="myproj", categories=["testing"],
+                                      phase="build", query="pytest", limit=limit)
+
+    loaded = {r["id"] for r in out["rules"]}
+    indexed = {r["id"] for r in out.get("rules_index", [])}
+    applicable = set(pinned) | {match, project_critical, global_lower, category}
+    assert loaded | indexed == applicable
+    assert not loaded & indexed
+    assert not (loaded | indexed) & set(excluded)
+    assert out["total_matched"] == len(applicable)
+    if limit == 0:
+        assert loaded == set()
+        assert out["pinned_rule_ids"] == []
+    else:
+        assert set(pinned) <= loaded
+        assert out["pinned_rule_ids"] == pinned
+        assert len(loaded) == (len(pinned) + 2 if limit == 100 else len(pinned))
+        assert all("surface_id" in r for r in out["rules"])
+    for rid in applicable:
+        row = store.db.execute("SELECT shown_count, last_fired FROM rules WHERE id=?", (rid,)).fetchone()
+        assert row["shown_count"] == (100 if rid in pinned else 0) + (rid in loaded)
+        assert (row["last_fired"] is not None) == (rid in loaded)
+
+
+def test_ranked_pins_use_slots_before_lexical_matches(store):
+    pin = _add_rule(store, "Mandatory obligation", scope="global", priority=10)
+    match = _add_rule(store, "pytest")
+    omitted = _add_rule(store, "Unrelated convention")
+
+    out = store.get_rules_for_context(project="myproj", query="pytest", limit=2)
+
+    assert [r["id"] for r in out["rules"]] == [pin, match]
+    assert [r["id"] for r in out["rules_index"]] == [omitted]
+
+
+def test_ranked_context_caps_nonpinned_rules_at_maximum(store):
+    ids = [_add_rule(store, f"pytest requirement {i}") for i in range(55)]
+
+    out = store.get_rules_for_context(project="myproj", query="pytest", limit=100)
+
+    assert out["rules_count"] == 50
+    assert {r["id"] for r in out["rules"] + out["rules_index"]} == set(ids)
+
+
+def test_ranked_context_complete_inventory_survives_dispatch(live_store):
+    s, server = live_store
+    ids = [_add_rule(s, content) for content in ("pytest", "Other obligation")]
+
+    raw = asyncio.run(server._do("self_rules_context", {"project": "myproj", "query": "pytest", "limit": 0}))
+    out = json.loads(raw)
+
+    assert out["rules"] == []
+    assert out["total_matched"] == 2
+    assert {r["id"] for r in out["rules_index"]} == set(ids)
+
+
+def test_ranked_context_does_not_change_ambient_lexical_only_ranking(store):
+    from rule_surfaces import RuleSurfacer
+
+    _add_rule(store, "Mandatory unrelated obligation", scope="global", priority=10)
+    match = _add_rule(store, "pytest")
+
+    ranked = RuleSurfacer(store.db).rank_rules("pytest", "myproj", lexical_only=True)
+
+    assert [r.rule_id for r in ranked] == [match]

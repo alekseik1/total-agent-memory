@@ -75,6 +75,7 @@ from rule_surfaces import (
     DEFAULT_REPORT_MIN_N,
     DEFAULT_SURFACE_LIMIT,
     MAX_SURFACE_LIMIT,
+    UNIVERSAL_RULE_PRIORITY,
     RULE_SUSPEND_MAX_UPPER,
     RULE_SUSPEND_MIN_RATED,
     RuleSurfacer,
@@ -3430,8 +3431,9 @@ class Store:
                 the phase filter. Without `query` it defaults to RULES_CONTEXT_LIMIT
                 (MEMORY_RULES_LIMIT env var), which is None (no cap) unless set;
                 with `query` it defaults to DEFAULT_SURFACE_LIMIT, capped at
-                MAX_SURFACE_LIMIT. 0 means return no rules. Negative values are
-                rejected with an error.
+                MAX_SURFACE_LIMIT. Ranked requests pin global priority-10 rules:
+                they use slots first and overflow a positive cap if necessary.
+                0 means return no rules. Negative values are rejected with an error.
             query: optional task text. When given, rules are ranked by relevance
                 and each one carries a surface_id for self_rules(action='followed').
             session_id: session the surfaces belong to (defaults to the server session).
@@ -3442,7 +3444,7 @@ class Store:
         self_patterns' stale-rule query, so a narrow `limit`/`MEMORY_RULES_LIMIT`
         also narrows that telemetry.
 
-        When the limit truncates, the response also carries `rules_index`
+        When ranking or the limit omits rules, the response carries `rules_index`
         (id/priority/category/head for the omitted rules, same ordering) and a
         `hint` pointing at manage_rule(action="get", ids=[...]) for full text.
         Both keys are absent when nothing was cut.
@@ -3457,17 +3459,41 @@ class Store:
             return {"error": f"limit must be >= 0, got {limit}"}
 
         if query is not None and str(query).strip():
-            # surface_rules clamps a limit of 0 up to 1.
-            surfaces = [] if limit == 0 else RuleSurfacer(self.db).surface_rules(
-                str(query), project, session_id or _current_sid() or "", "self_rules_context",
-                DEFAULT_SURFACE_LIMIT if limit is None else limit,
-                categories=categories, phase=phase)
+            surfacer = RuleSurfacer(self.db)
+            ranked = surfacer.rank_rules(str(query), project, categories=categories,
+                                         phase=phase, include_unmatched=True)
+            pinned = sorted(
+                (item for item in ranked if item.rule["scope"] == "global"
+                 and int(item.rule.get("priority") or 0) >= UNIVERSAL_RULE_PRIORITY),
+                key=lambda item: (-int(item.rule.get("priority") or 0), item.rule_id))
+            pinned_ids = {item.rule_id for item in pinned}
+            effective = min(DEFAULT_SURFACE_LIMIT if limit is None else limit,
+                            MAX_SURFACE_LIMIT)
+            selected = [] if effective == 0 else pinned + [
+                item for item in ranked if item.rule_id not in pinned_ids and item.score > 0
+            ][:max(0, effective - len(pinned))]
+            selected_ids = {item.rule_id for item in selected}
+            omitted = [item.rule for item in ranked if item.rule_id not in selected_ids]
+            surfaces = surfacer.record_surfaces(
+                selected, str(query), project, session_id or _current_sid() or "",
+                "self_rules_context") if selected else []
             if surfaces:
                 # _record_surface already bumped shown_count.
                 self._mark_rules_shown([s.rule_id for s in surfaces], utc_now(), bump_shown=False)
-            result = {"rules_count": len(surfaces),
+            result = {"rules_count": len(surfaces), "total_matched": len(ranked),
                       "rules": [surface.to_dict() for surface in surfaces],
+                      "pinned_rule_ids": [item.rule_id for item in pinned
+                                          if item.rule_id in selected_ids],
                       "ranking": surfaces[0].ranking if surfaces else "lexical"}
+            if omitted:
+                result["rules_index"] = [
+                    {"id": r["id"], "priority": r["priority"],
+                     "category": r["category"], "head": r["content"][:80]}
+                    for r in omitted]
+                result["hint"] = (
+                    f"{len(omitted)} applicable rules omitted by ranked loading are listed "
+                    "in `rules_index` (id/priority/category/head only). They still apply - "
+                    "fetch their full text with self_rules(action='get', ids=[...]).")
             if phase is not None:
                 result["phase_filter"] = phase
             return result
@@ -6049,7 +6075,10 @@ async def _tool_catalogue():
                         "Only rules actually returned get shown_count/last_fired bumped (a load is "
                         "not a fire), and last_fired feeds the self_patterns stale-rules report - "
                         "narrowing this limit also narrows that telemetry. "
-                        "When the limit truncates, the response carries `rules_index` "
+                        "Ranked requests pin global priority-10 rules, even beyond a positive limit; "
+                        "limit=0 returns inventory only. Pinning can increase tokens per load. "
+                        "All applicable rules are either loaded or listed in `rules_index`, "
+                        "including lexical nonmatches. When any are omitted, the response carries `rules_index` "
                         "(id/priority/category/head for every omitted rule, same ordering) and "
                         "a `hint`: those rules still bind you - fetch their full text with "
                         "self_rules(action='get', ids=[...]). Both keys are absent when nothing "
@@ -6069,7 +6098,9 @@ async def _tool_catalogue():
                               "description": "Optional cap on number of rules returned, applied after "
                                              "the phase filter. Defaults to the MEMORY_RULES_LIMIT env "
                                              "var (unset = no cap); with `query`, defaults to "
-                                             f"{DEFAULT_SURFACE_LIMIT}, capped at {MAX_SURFACE_LIMIT}."},
+                                             f"{DEFAULT_SURFACE_LIMIT}, capped at {MAX_SURFACE_LIMIT} "
+                                             "except pinned global priority-10 rules can overflow a positive cap. "
+                                             "0 returns inventory only."},
                     "query": {"type": "string",
                               "description": "Optional task text: rank rules by relevance and return a "
                                              "surface_id per rule for self_rules(action='followed')."},

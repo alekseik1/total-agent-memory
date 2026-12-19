@@ -8,12 +8,15 @@ proposes new skills, and generates weekly digests.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import sys
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
+
+DEFAULT_MAX_NEW_PAIRS_PER_NODE = 10
 
 LOG = lambda msg: sys.stderr.write(f"[memory-reflection] {msg}\n")
 
@@ -183,82 +186,119 @@ class SynthesizePhase:
         return patterns
 
     def strengthen_cooccurrences(
-        self, days: int = 30, min_count: int = 3
+        self, days: int = 30, min_count: int = 3,
+        max_new_pairs_per_node: int = DEFAULT_MAX_NEW_PAIRS_PER_NODE,
     ) -> int:
+        """Refresh co-occurrence evidence and create bounded new pairs.
+
+        A node gains at most ``max_new_pairs_per_node`` pairs per invocation,
+        strongest support first. Existing pairs bypass the cap. Weight is a
+        monotone support-derived floor, preserving historical weights without
+        repeatedly crediting unchanged evidence. Expired support updates only
+        provenance; it never prunes or weakens an edge.
         """
-        Find concepts that co-occur in knowledge records.
-        Create or strengthen 'mentioned_with' edges in the graph.
-        Returns number of edges created/strengthened.
-        """
+        if days < 0 or min_count < 1 or max_new_pairs_per_node < 0:
+            raise ValueError("days/cap must be nonnegative and min_count positive")
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=days)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        modified = 0
+        # A disk-spillable temporary relation avoids holding the entire graph
+        # in Python or doing one evidence intersection query per stored edge.
+        self.db.execute("""CREATE TEMP TABLE cooccurrence_support AS
+            SELECT kn1.node_id AS node_a, kn2.node_id AS node_b,
+                   COUNT(DISTINCT k.id) AS support,
+                   GROUP_CONCAT(DISTINCT k.id) AS evidence,
+                   MAX(k.created_at) AS newest
+            FROM knowledge_nodes kn1
+            JOIN knowledge_nodes kn2
+              ON kn1.knowledge_id = kn2.knowledge_id
+             AND kn1.node_id < kn2.node_id
+            JOIN knowledge k ON kn1.knowledge_id = k.id
+            WHERE k.created_at >= ? AND k.status = 'active'
+            GROUP BY kn1.node_id, kn2.node_id""", (cutoff,))
+        self.db.execute("""CREATE UNIQUE INDEX cooccurrence_support_pair
+            ON cooccurrence_support(node_a, node_b)""")
 
-        # Find co-occurring node pairs in recent knowledge
-        rows = self.db.execute(
-            """SELECT kn1.node_id AS node_a, kn2.node_id AS node_b,
-                      COUNT(*) AS cnt
-               FROM knowledge_nodes kn1
-               JOIN knowledge_nodes kn2
-                 ON kn1.knowledge_id = kn2.knowledge_id
-                 AND kn1.node_id < kn2.node_id
-               JOIN knowledge k ON kn1.knowledge_id = k.id
-               WHERE k.created_at >= ?
-                 AND k.status = 'active'
-               GROUP BY kn1.node_id, kn2.node_id
-               HAVING cnt >= ?
-               ORDER BY cnt DESC""",
-            (cutoff, min_count),
-        ).fetchall()
+        self.db.execute("SAVEPOINT cooccurrence_update")
+        existing = candidates = None
+        try:
+            def provenance(row):
+                ids = sorted(int(value) for value in (row["evidence"] or "").split(",") if value)
+                return json.dumps({
+                    "writer": "cooccurrence", "version": 1, "days": days,
+                    "support": row["support"] or 0,
+                    "evidence_sha256": hashlib.sha256(
+                        ",".join(map(str, ids)).encode("ascii")).hexdigest(),
+                }, sort_keys=True, separators=(",", ":"))
 
-        edges_modified = 0
-        for row in rows:
-            node_a = row["node_a"]
-            node_b = row["node_b"]
-            count = row["cnt"]
+            # Include both orientations and zero/below-threshold support. Only
+            # this writer's provenance is replaced; manually authored context
+            # and other graph writers remain intact.
+            existing = self.db.execute("""SELECT e.id, e.weight, e.context,
+                       s.support, s.evidence, s.newest
+                FROM graph_edges e LEFT JOIN cooccurrence_support s
+                  ON s.node_a = MIN(e.source_id, e.target_id)
+                 AND s.node_b = MAX(e.source_id, e.target_id)
+                WHERE e.relation_type = 'mentioned_with'""")
+            for row in existing:
+                old = _parse_json(row["context"], {})
+                owned = isinstance(old, dict) and old.get("writer") == "cooccurrence"
+                if not owned and not (row["context"] or "").startswith("Co-occurred in "):
+                    continue
+                context = provenance(row)
+                if row["context"] == context:
+                    continue
+                count = row["support"] or 0
+                old_support = old.get("support") if owned else None
+                increased = (isinstance(old_support, int) and count > old_support
+                             and count >= min_count)
+                weight = (max(row["weight"], min(0.3 + 0.1 * count, 3.0))
+                          if increased else row["weight"])
+                # Adopting legacy edges is metadata-only. Subsequent evidence
+                # increases can raise the support floor once, independent of
+                # how often reflection runs.
+                reinforced = owned and weight > row["weight"]
+                self.db.execute("""UPDATE graph_edges SET context = ?, weight = ?,
+                    last_reinforced_at = CASE WHEN ? THEN ? ELSE last_reinforced_at END,
+                    reinforcement_count = reinforcement_count + ? WHERE id = ?""",
+                    (context, weight, reinforced, row["newest"], int(reinforced), row["id"]))
+                modified += 1
 
-            # Check if edge already exists
-            existing = self.db.execute(
-                """SELECT id, weight FROM graph_edges
-                   WHERE source_id = ? AND target_id = ?
-                     AND relation_type = 'mentioned_with'""",
-                (node_a, node_b),
-            ).fetchone()
-
-            if existing:
-                # Strengthen: add weight proportional to co-occurrence count
-                new_weight = min(existing["weight"] + 0.05 * count, 10.0)
-                self.db.execute(
-                    """UPDATE graph_edges
-                       SET weight = ?,
-                           last_reinforced_at = ?,
-                           reinforcement_count = reinforcement_count + 1
-                       WHERE id = ?""",
-                    (new_weight, _now(), existing["id"]),
-                )
-            else:
-                # Create new edge with weight based on count
-                initial_weight = min(0.3 + 0.1 * count, 3.0)
-                self.db.execute(
-                    """INSERT INTO graph_edges
-                       (id, source_id, target_id, relation_type, weight, context, created_at)
-                       VALUES (?, ?, ?, 'mentioned_with', ?, ?, ?)""",
-                    (
-                        _new_id(),
-                        node_a,
-                        node_b,
-                        initial_weight,
-                        f"Co-occurred in {count} knowledge records",
-                        _now(),
-                    ),
-                )
-            edges_modified += 1
-
-        if edges_modified > 0:
+            fanout: dict[str, int] = defaultdict(int)
+            candidates = self.db.execute("""SELECT s.* FROM cooccurrence_support s
+                WHERE s.support >= ? AND NOT EXISTS (
+                    SELECT 1 FROM graph_edges e
+                    WHERE e.relation_type = 'mentioned_with' AND
+                    ((e.source_id = s.node_a AND e.target_id = s.node_b) OR
+                     (e.source_id = s.node_b AND e.target_id = s.node_a)))
+                ORDER BY s.support DESC, s.node_a, s.node_b""", (min_count,))
+            for row in candidates:
+                a, b = row["node_a"], row["node_b"]
+                if fanout[a] >= max_new_pairs_per_node or fanout[b] >= max_new_pairs_per_node:
+                    continue
+                self.db.execute("""INSERT INTO graph_edges
+                    (id, source_id, target_id, relation_type, weight, context, created_at)
+                    VALUES (?, ?, ?, 'mentioned_with', ?, ?, ?)""",
+                    (_new_id(), a, b, min(0.3 + 0.1 * row["support"], 3.0),
+                     provenance(row), _now()))
+                fanout[a] += 1
+                fanout[b] += 1
+                modified += 1
+            self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
+        except Exception:
+            self.db.execute("ROLLBACK TO SAVEPOINT cooccurrence_update")
+            self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
+            raise
+        finally:
+            for cursor in (existing, candidates):
+                if cursor is not None:
+                    cursor.close()
+            self.db.execute("DROP TABLE cooccurrence_support")
+        if modified:
             self.db.commit()
-            LOG(f"Strengthened/created {edges_modified} co-occurrence edges")
-
-        return edges_modified
+            LOG(f"Refreshed/created {modified} co-occurrence edges")
+        return modified
 
     def propose_skills(self, clusters: list[list[dict]]) -> list[dict]:
         """

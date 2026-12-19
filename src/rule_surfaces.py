@@ -52,6 +52,8 @@ RULE_SUSPEND_MAX_UPPER = 0.4
 # ── Surfacing ──────────────────────────────────────────────────────────────
 DEFAULT_SURFACE_LIMIT = 10
 MAX_SURFACE_LIMIT = 50
+# Context requests always load these highest-priority global obligations.
+UNIVERSAL_RULE_PRIORITY = 10
 # Rules shown this often without a single follow lose part of their score.
 DAMPING_MIN_SHOWN = 10
 DAMPING_FACTOR = 0.6
@@ -614,12 +616,15 @@ class RuleSurfacer:
         phase: str | None = None,
         exclude_rule_ids: Collection[int] = (),
         lexical_only: bool = False,
+        include_unmatched: bool = False,
     ) -> list[RankedRule]:
         """Active rules in scope ranked for ``query``, without recording anything.
 
         Lexical matches come first by score; with none, every rule in priority
         order (``ranking='priority'``) unless ``lexical_only``, which returns [].
         Rules in ``exclude_rule_ids`` are left out before ranking.
+        ``include_unmatched`` retains the entire applicable corpus for context
+        inventories; ambient lexical-only callers retain their existing behavior.
         """
         scopes = ["global", f"project:{project}", *(f"category:{c}" for c in categories or ())]
         placeholders = ",".join("?" for _ in scopes)
@@ -652,6 +657,10 @@ class RuleSurfacer:
         lexical = [item for item in scored if item.score > 0]
         if lexical:
             lexical.sort(key=lambda item: (-item.score, -item.weight, item.rule_id))
+            if include_unmatched and not lexical_only:
+                unmatched = [item for item in scored if item.score == 0]
+                unmatched.sort(key=lambda item: (-item.weight, item.rule_id))
+                return lexical + unmatched
             return lexical
         if lexical_only:
             return []
