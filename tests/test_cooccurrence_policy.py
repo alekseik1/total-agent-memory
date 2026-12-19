@@ -190,7 +190,7 @@ def test_cognitive_action_context_and_telemetry_are_preserved(graph):
     assert snapshot(graph) == before
 
 
-def test_concurrent_wal_writer_defers_stale_snapshot(graph, tmp_path, capsys):
+def test_concurrent_wal_writer_change_skips_stale_planned_edge(graph, tmp_path):
     evidence(graph, ["a", "b"], count=2)
     graph.execute("INSERT INTO graph_edges VALUES ('edge','a','b','mentioned_with',0.5,'Co-occurred in 2 knowledge records','old','old',0)")
     SynthesizePhase(graph).strengthen_cooccurrences()
@@ -223,7 +223,6 @@ def test_concurrent_wal_writer_defers_stale_snapshot(graph, tmp_path, capsys):
         assert row["weight"] == pytest.approx(0.8)
         assert row["reinforcement_count"] == 1
         assert stale.execute("SELECT COUNT(*) FROM sqlite_temp_master WHERE name='cooccurrence_support'").fetchone()[0] == 0
-        assert "deferred due concurrent database change" in capsys.readouterr().err
         assert SynthesizePhase(stale).strengthen_cooccurrences() == 0
     finally:
         stale.close()
@@ -267,12 +266,11 @@ def test_existing_edge_scan_allows_peer_write_before_applying_changes(wal_graph)
                 peer.rollback()
         return row
 
-    before = snapshot(db)
     db.row_factory = row_factory
     try:
-        assert SynthesizePhase(db).strengthen_cooccurrences() == 0
+        assert SynthesizePhase(db).strengthen_cooccurrences() == 2
         assert observed == ["written"]
-        assert snapshot(db) == before
+        assert [json.loads(r["context"])["writer"] for r in db.execute("SELECT context FROM graph_edges")] == ["cooccurrence"] * 2
         assert not db.in_transaction
     finally:
         db.row_factory = sqlite3.Row
@@ -335,3 +333,101 @@ def test_orphan_cleanup_failure_rolls_back_and_releases_transaction(wal_graph):
     assert db.execute("SELECT COUNT(*) FROM sqlite_temp_master").fetchone()[0] == 0
     peer.execute("INSERT INTO peer_probe VALUES ('after failed cleanup')")
     peer.commit()
+
+
+def legacy_edges(db, pairs):
+    db.executemany("INSERT INTO graph_edges VALUES (?,?,?,'mentioned_with',0.5,'Co-occurred in 3 knowledge records','old','old',0)",
+                   [(a + b, a, b) for a, b in pairs])
+    db.commit()
+
+
+def peer_before_apply(db, write):
+    # Fires once, right before the first main-DB write statement or batch.
+    def trace(sql):
+        if not write.done and sql.startswith(("BEGIN IMMEDIATE", "UPDATE graph_edges", "INSERT INTO graph_edges")):
+            write.done = True
+            write()
+    write.done = False
+    db.set_trace_callback(trace)
+
+
+def test_batches_release_writer_between_batches(wal_graph, monkeypatch):
+    db, peer = wal_graph
+    monkeypatch.setattr("reflection.synthesize.COOCCURRENCE_APPLY_BATCH", 1)
+    evidence(db, ["a", "b", "c"])
+    legacy_edges(db, [("a", "b"), ("a", "c"), ("b", "c")])
+    updates = []
+    observed = []
+
+    def trace(sql):
+        if sql.startswith("UPDATE graph_edges"):
+            updates.append(sql)
+        elif updates and not observed and not db.in_transaction:
+            try:
+                peer.execute("INSERT INTO peer_probe VALUES ('between batches')")
+                peer.commit()
+                observed.append(len(updates))
+            except sqlite3.OperationalError:
+                peer.rollback()
+                observed.append("locked")
+
+    db.set_trace_callback(trace)
+    try:
+        assert SynthesizePhase(db).strengthen_cooccurrences(max_new_pairs_per_node=0) == 3
+    finally:
+        db.set_trace_callback(None)
+    assert observed == [1]
+    assert len(updates) == 3
+    assert not db.in_transaction
+
+
+def test_peer_edge_change_before_apply_is_skipped(wal_graph):
+    db, peer = wal_graph
+    evidence(db, ["a", "b", "c"])
+    legacy_edges(db, [("a", "b"), ("a", "c"), ("b", "c")])
+
+    def write():
+        peer.execute("UPDATE graph_edges SET weight = 9 WHERE id = 'ac'")
+        peer.commit()
+
+    peer_before_apply(db, write)
+    try:
+        assert SynthesizePhase(db).strengthen_cooccurrences(max_new_pairs_per_node=0) == 2
+    finally:
+        db.set_trace_callback(None)
+    rows = {r["id"]: r for r in db.execute("SELECT * FROM graph_edges")}
+    assert (rows["ac"]["weight"], rows["ac"]["context"]) == (9, "Co-occurred in 3 knowledge records")
+    assert all(json.loads(rows[i]["context"])["writer"] == "cooccurrence" for i in ("ab", "bc"))
+    assert not db.in_transaction
+
+
+def test_peer_insert_of_planned_pair_is_not_duplicated(wal_graph):
+    db, peer = wal_graph
+    evidence(db, ["a", "b", "c"])
+    legacy_edges(db, [("a", "c")])
+
+    def write():
+        peer.execute("INSERT INTO graph_edges VALUES ('peer','b','a','mentioned_with',1,'peer','now','now',0)")
+        peer.commit()
+
+    peer_before_apply(db, write)
+    try:
+        assert SynthesizePhase(db).strengthen_cooccurrences() == 2
+    finally:
+        db.set_trace_callback(None)
+    pairs = sorted(tuple(sorted((r[0], r[1]))) for r in db.execute("SELECT source_id, target_id FROM graph_edges"))
+    assert pairs == [("a", "b"), ("a", "c"), ("b", "c")]
+    assert db.execute("SELECT context FROM graph_edges WHERE id = 'peer'").fetchone()[0] == "peer"
+
+
+def test_failure_in_later_batch_keeps_committed_batches(graph, monkeypatch):
+    monkeypatch.setattr("reflection.synthesize.COOCCURRENCE_APPLY_BATCH", 1)
+    evidence(graph, ["a", "b", "c"])
+    graph.execute("""CREATE TRIGGER fail_edge BEFORE INSERT ON graph_edges
+        WHEN NEW.source_id='a' AND NEW.target_id='c'
+        BEGIN SELECT RAISE(ABORT,'test failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="test failure"):
+        SynthesizePhase(graph).strengthen_cooccurrences()
+    assert [(r[1], r[2]) for r in snapshot(graph)] == [("a", "b")]
+    assert graph.execute("SELECT COUNT(*) FROM sqlite_temp_master").fetchone()[0] == 0
+    assert not graph.in_transaction

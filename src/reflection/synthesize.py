@@ -18,6 +18,7 @@ from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
 DEFAULT_MAX_NEW_PAIRS_PER_NODE = 10
+COOCCURRENCE_APPLY_BATCH = 500
 
 LOG = lambda msg: sys.stderr.write(f"[memory-reflection] {msg}\n")
 
@@ -198,10 +199,12 @@ class SynthesizePhase:
         existing pairs bypass admission. Weight is a monotone support-derived
         floor, preserving historical weights without
         repeatedly crediting unchanged evidence. Expired support updates only
-        provenance; it never prunes or weakens an edge. A read snapshot guards
-        evidence through commit. Concurrent writes can defer the entire pass
-        until its next scheduled run; a continuously busy database may delay
-        synthesis, without reserving the main writer lock during the scan.
+        provenance; it never prunes or weakens an edge. Changes are planned
+        from one read snapshot without reserving the main writer lock, then
+        applied in bounded batches, each its own short write transaction with
+        per-row compare-and-set. Evidence may be one planning window stale; an
+        edge a peer changed meanwhile is skipped and the next run refreshes it.
+        A busy database defers the remaining batches to the next run.
         """
         if days < 0 or min_count < 1 or max_new_pairs_per_node < 0:
             raise ValueError("days/cap must be nonnegative and min_count positive")
@@ -209,10 +212,12 @@ class SynthesizePhase:
             datetime.now(timezone.utc) - timedelta(days=days)
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
         modified = 0
+        # The apply phase starts its own transactions after planning.
+        self.db.commit()
         # A disk-spillable temporary relation avoids holding the entire graph
         # in Python or doing one evidence intersection query per stored edge.
         self.db.execute("SAVEPOINT cooccurrence_update")
-        existing = candidates = updates = inserts = None
+        existing = candidates = None
         try:
             self.db.execute("""CREATE TEMP TABLE cooccurrence_support AS
                 SELECT kn1.node_id AS node_a, kn2.node_id AS node_b,
@@ -233,7 +238,7 @@ class SynthesizePhase:
             # the expensive scans before applying even the first changed edge.
             self.db.execute("""CREATE TEMP TABLE cooccurrence_updates
                 (context TEXT, weight REAL, reinforced INTEGER, newest TEXT,
-                 increment INTEGER, id TEXT)""")
+                 increment INTEGER, id TEXT, old_context TEXT, old_weight REAL)""")
             self.db.execute("""CREATE TEMP TABLE cooccurrence_inserts
                 (id TEXT, source_id TEXT, target_id TEXT, weight REAL,
                  context TEXT, created_at TEXT)""")
@@ -276,9 +281,9 @@ class SynthesizePhase:
                 # increases can raise the support floor once, independent of
                 # how often reflection runs.
                 reinforced = owned and weight > row["weight"]
-                self.db.execute("INSERT INTO cooccurrence_updates VALUES (?, ?, ?, ?, ?, ?)",
-                    (context, weight, reinforced, row["newest"], int(reinforced), row["id"]))
-                modified += 1
+                self.db.execute("INSERT INTO cooccurrence_updates VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (context, weight, reinforced, row["newest"], int(reinforced), row["id"],
+                     row["context"], row["weight"]))
 
             fanout: dict[str, int] = defaultdict(int)
             # Admission consumes both endpoint slots even for existing pairs.
@@ -302,36 +307,63 @@ class SynthesizePhase:
                 self.db.execute("INSERT INTO cooccurrence_inserts VALUES (?, ?, ?, ?, ?, ?)",
                     (_new_id(), a, b, min(0.3 + 0.1 * row["support"], 3.0),
                      provenance(row), _now()))
-                modified += 1
-            updates = self.db.execute("SELECT * FROM cooccurrence_updates")
-            for row in updates:
-                self.db.execute("""UPDATE graph_edges SET context = ?, weight = ?,
+            # Ends the read snapshot; the TEMP plan tables survive the commit.
+            self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
+
+            # Each batch is its own short write transaction. Compare-and-set
+            # skips rows a peer changed after planning; a peer may also have
+            # created a planned pair, in either orientation.
+            plan = (
+                ("""SELECT rowid, context, weight, reinforced, newest, increment, id,
+                           old_context, old_weight
+                    FROM cooccurrence_updates WHERE rowid > ? ORDER BY rowid LIMIT ?""",
+                 """UPDATE graph_edges SET context = ?, weight = ?,
                     last_reinforced_at = CASE WHEN ? THEN ? ELSE last_reinforced_at END,
-                    reinforcement_count = reinforcement_count + ? WHERE id = ?""", tuple(row))
-            inserts = self.db.execute("SELECT * FROM cooccurrence_inserts")
-            for row in inserts:
-                self.db.execute("""INSERT INTO graph_edges
+                    reinforcement_count = reinforcement_count + ?
+                    WHERE id = ? AND context IS ? AND weight IS ?"""),
+                ("""SELECT rowid, id, source_id, target_id, weight, context, created_at
+                    FROM cooccurrence_inserts WHERE rowid > ? ORDER BY rowid LIMIT ?""",
+                 """INSERT INTO graph_edges
                     (id, source_id, target_id, relation_type, weight, context, created_at)
-                    VALUES (?, ?, ?, 'mentioned_with', ?, ?, ?)""", tuple(row))
-            self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
+                    SELECT ?1, ?2, ?3, 'mentioned_with', ?4, ?5, ?6
+                    WHERE NOT EXISTS (SELECT 1 FROM graph_edges
+                        WHERE relation_type = 'mentioned_with' AND
+                        ((source_id = ?2 AND target_id = ?3) OR
+                         (source_id = ?3 AND target_id = ?2)))"""),
+            )
+            for select, apply in plan:
+                last = 0
+                while batch := self.db.execute(
+                        select, (last, COOCCURRENCE_APPLY_BATCH)).fetchall():
+                    last = batch[-1][0]
+                    self.db.execute("BEGIN IMMEDIATE")
+                    try:
+                        applied = sum(self.db.execute(apply, tuple(row)[1:]).rowcount
+                                      for row in batch)
+                        self.db.commit()
+                    except BaseException:
+                        self.db.rollback()
+                        raise
+                    modified += applied
         except Exception as exc:
-            self.db.execute("ROLLBACK TO SAVEPOINT cooccurrence_update")
-            self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
+            # Only a planning failure is still inside the savepoint.
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK TO SAVEPOINT cooccurrence_update")
+                self.db.execute("RELEASE SAVEPOINT cooccurrence_update")
             if (isinstance(exc, sqlite3.OperationalError)
                     and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY):
-                LOG("Co-occurrence synthesis deferred due concurrent database change; "
-                    "retry on next scheduled run")
-                return 0
+                LOG(f"Co-occurrence synthesis deferred after {modified} edges due "
+                    "concurrent database change; retry on next scheduled run")
+                return modified
             raise
         finally:
-            for cursor in (existing, candidates, updates, inserts):
+            for cursor in (existing, candidates):
                 if cursor is not None:
                     cursor.close()
             self.db.execute("DROP TABLE IF EXISTS cooccurrence_support")
             self.db.execute("DROP TABLE IF EXISTS cooccurrence_updates")
             self.db.execute("DROP TABLE IF EXISTS cooccurrence_inserts")
         if modified:
-            self.db.commit()
             LOG(f"Refreshed/created {modified} co-occurrence edges")
         return modified
 
