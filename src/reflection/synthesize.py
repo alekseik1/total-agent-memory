@@ -272,8 +272,8 @@ class SynthesizePhase:
                     WHERE e.relation_type = 'mentioned_with' AND
                     ((e.source_id = s.node_a AND e.target_id = s.node_b) OR
                      (e.source_id = s.node_b AND e.target_id = s.node_a)))
-                ORDER BY s.support DESC, s.node_a, s.node_b""", (min_count,))
-            for row in candidates:
+                ORDER BY s.support DESC, s.node_a, s.node_b""", (min_count,)) if max_new_pairs_per_node else None
+            for row in candidates or ():
                 a, b = row["node_a"], row["node_b"]
                 if fanout[a] >= max_new_pairs_per_node or fanout[b] >= max_new_pairs_per_node:
                     continue

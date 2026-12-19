@@ -645,6 +645,18 @@ def test_ranked_context_caps_nonpinned_rules_at_maximum(store):
     assert {r["id"] for r in out["rules"] + out["rules_index"]} == set(ids)
 
 
+def test_ranked_context_pins_overflow_even_the_maximum_cap(store):
+    ids = [_add_rule(store, f"universal obligation {i}", scope="global", priority=10)
+           for i in range(51)]
+
+    out = store.get_rules_for_context(project="myproj", query="unmatched", limit=50)
+
+    assert out["rules_count"] == 51
+    assert out["pinned_rule_ids"] == ids
+    assert "rules_index" not in out
+    assert "hint" not in out
+
+
 def test_ranked_context_complete_inventory_survives_dispatch(live_store):
     s, server = live_store
     ids = [_add_rule(s, content) for content in ("pytest", "Other obligation")]
