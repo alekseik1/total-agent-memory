@@ -6,6 +6,7 @@ Replaces the native LaunchAgent `com.claude.memory.reflection` (macOS).
 Watches `$CLAUDE_MEMORY_DIR/.reflect-pending` for changes and drains the
 reflection queues with debouncing. Also runs a safety-net reflection cycle
 every `REFLECT_INTERVAL_SEC` seconds (default 1h).
+Delays both periodic runs at startup by `REFLECT_STARTUP_DELAY_SEC` (default 600s).
 
 Runs in the `reflection` compose service.
 """
@@ -26,6 +27,7 @@ INTERVAL_SEC = int(os.environ.get("REFLECT_INTERVAL_SEC", "3600"))
 # (StartCalendarInterval / OnCalendar 02/08/14/20). Docker has no calendar
 # scheduler, so this is interval-based: 6h apart covers the same cadence.
 FULL_INTERVAL_SEC = int(os.environ.get("REFLECT_FULL_INTERVAL_SEC", "21600"))
+STARTUP_DELAY_SEC = int(os.environ.get("REFLECT_STARTUP_DELAY_SEC", "600"))
 SRC_DIR = Path(os.environ.get("CLAUDE_TOTAL_MEMORY_SRC", "/app/src"))
 
 
@@ -57,16 +59,23 @@ def _run_reflection(scope: str = "auto") -> None:
         _log(f"reflection run (scope={scope}) failed: {e}")
 
 
+def _startup_schedule(now: float) -> tuple[float, float]:
+    return (
+        now - INTERVAL_SEC + STARTUP_DELAY_SEC,
+        now - FULL_INTERVAL_SEC + STARTUP_DELAY_SEC,
+    )
+
+
 def main() -> None:
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     _log(
         f"watching {TRIGGER_FILE} (debounce={DEBOUNCE_SEC}s, "
-        f"interval={INTERVAL_SEC}s, full_interval={FULL_INTERVAL_SEC}s)"
+        f"interval={INTERVAL_SEC}s, full_interval={FULL_INTERVAL_SEC}s, "
+        f"startup_delay={STARTUP_DELAY_SEC}s)"
     )
 
     last_trigger_mtime = 0.0
-    last_run_at = 0.0
-    last_full_run_at = 0.0
+    last_run_at, last_full_run_at = _startup_schedule(time.time())
     pending_since = 0.0
 
     while True:

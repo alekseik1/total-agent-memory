@@ -159,6 +159,7 @@ services:
     image: total-agent-memory:latest
     container_name: tam-reflection
     restart: unless-stopped
+    cpus: "1.0"
     depends_on:
       dashboard:
         condition: service_started
@@ -171,6 +172,8 @@ services:
       # macOS/systemd calendar jobs (02/08/14/20), interval-based here since
       # Docker has no calendar scheduler. Independent of the auto/drain path.
       REFLECT_FULL_INTERVAL_SEC: "21600"
+      # The startup full run starved MCP on a 2-CPU host.
+      REFLECT_STARTUP_DELAY_SEC: "600"
       MEMORY_FACT_MERGE_ENABLED: ${MEMORY_FACT_MERGE_ENABLED:-false}
     volumes:
       - memory-data:/data
