@@ -238,7 +238,8 @@ class SynthesizePhase:
             # the expensive scans before applying even the first changed edge.
             self.db.execute("""CREATE TEMP TABLE cooccurrence_updates
                 (context TEXT, weight REAL, reinforced INTEGER, newest TEXT,
-                 increment INTEGER, id TEXT, old_context TEXT, old_weight REAL)""")
+                 increment INTEGER, id TEXT, old_context TEXT, old_weight REAL,
+                 old_source_id TEXT, old_target_id TEXT)""")
             self.db.execute("""CREATE TEMP TABLE cooccurrence_inserts
                 (id TEXT, source_id TEXT, target_id TEXT, weight REAL,
                  context TEXT, created_at TEXT)""")
@@ -256,7 +257,7 @@ class SynthesizePhase:
             # this writer's provenance is replaced; manually authored context
             # and other graph writers remain intact.
             existing = self.db.execute("""SELECT e.id, e.weight, e.context,
-                       s.support, s.evidence, s.newest
+                       e.source_id, e.target_id, s.support, s.evidence, s.newest
                 FROM graph_edges e LEFT JOIN cooccurrence_support s
                   ON s.node_a = MIN(e.source_id, e.target_id)
                  AND s.node_b = MAX(e.source_id, e.target_id)
@@ -281,9 +282,9 @@ class SynthesizePhase:
                 # increases can raise the support floor once, independent of
                 # how often reflection runs.
                 reinforced = owned and weight > row["weight"]
-                self.db.execute("INSERT INTO cooccurrence_updates VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                self.db.execute("INSERT INTO cooccurrence_updates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (context, weight, reinforced, row["newest"], int(reinforced), row["id"],
-                     row["context"], row["weight"]))
+                     row["context"], row["weight"], row["source_id"], row["target_id"]))
 
             fanout: dict[str, int] = defaultdict(int)
             # Admission consumes both endpoint slots even for existing pairs.
@@ -315,12 +316,13 @@ class SynthesizePhase:
             # created a planned pair, in either orientation.
             plan = (
                 ("""SELECT rowid, context, weight, reinforced, newest, increment, id,
-                           old_context, old_weight
+                           old_context, old_weight, old_source_id, old_target_id
                     FROM cooccurrence_updates WHERE rowid > ? ORDER BY rowid LIMIT ?""",
                  """UPDATE graph_edges SET context = ?, weight = ?,
                     last_reinforced_at = CASE WHEN ? THEN ? ELSE last_reinforced_at END,
                     reinforcement_count = reinforcement_count + ?
-                    WHERE id = ? AND context IS ? AND weight IS ?"""),
+                    WHERE id = ? AND context IS ? AND weight IS ?
+                    AND source_id IS ? AND target_id IS ?"""),
                 ("""SELECT rowid, id, source_id, target_id, weight, context, created_at
                     FROM cooccurrence_inserts WHERE rowid > ? ORDER BY rowid LIMIT ?""",
                  """INSERT INTO graph_edges

@@ -401,6 +401,32 @@ def test_peer_edge_change_before_apply_is_skipped(wal_graph):
     assert not db.in_transaction
 
 
+def test_peer_repoint_of_planned_edge_before_apply_is_skipped(wal_graph):
+    db, peer = wal_graph
+    evidence(db, ["a", "b", "c"])
+    legacy_edges(db, [("a", "b"), ("b", "c")])
+    # Owned edge with older support: the plan would replace provenance and reinforce it.
+    owned = json.dumps({"writer": "cooccurrence", "version": 1, "days": 30, "support": 2,
+                        "evidence_sha256": "old"}, sort_keys=True, separators=(",", ":"))
+    db.execute("INSERT INTO graph_edges VALUES ('ac','a','c','mentioned_with',0.5,?,'old','old',4)", (owned,))
+    db.commit()
+
+    def write():
+        # Node merge relocates the endpoint only (merge_duplicate_nodes).
+        peer.execute("UPDATE graph_edges SET target_id = 'd' WHERE id = 'ac'")
+        peer.commit()
+
+    peer_before_apply(db, write)
+    try:
+        assert SynthesizePhase(db).strengthen_cooccurrences(max_new_pairs_per_node=0) == 2
+    finally:
+        db.set_trace_callback(None)
+    row = db.execute("SELECT * FROM graph_edges WHERE id = 'ac'").fetchone()
+    assert (row["source_id"], row["target_id"], row["context"], row["weight"],
+            row["last_reinforced_at"], row["reinforcement_count"]) == ("a", "d", owned, 0.5, "old", 4)
+    assert not db.in_transaction
+
+
 def test_peer_insert_of_planned_pair_is_not_duplicated(wal_graph):
     db, peer = wal_graph
     evidence(db, ["a", "b", "c"])
