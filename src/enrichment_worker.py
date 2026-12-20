@@ -646,8 +646,11 @@ def process_task(db, task: EnrichmentTask, *, store=None) -> tuple[bool, str | N
             )
             db.commit()
         except LeaseLost:
+            db.rollback()
             raise
         except Exception as e:
+            # A failed write can leave SQLite's writer lock held into the next stage.
+            db.rollback()
             LOG(f"stage {label!r} failed for kid={task.knowledge_id}: {e}")
             errors.append(f"{label}: {e}")
             transient_only = transient_only and isinstance(e, TRANSIENT_ERRORS)

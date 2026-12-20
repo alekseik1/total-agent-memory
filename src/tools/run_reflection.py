@@ -27,6 +27,7 @@ SRC = HERE.parent
 sys.path.insert(0, str(SRC))
 
 from paths import memory_dir as _resolve_memory_dir
+from tam_daemon.registry import FileLock
 
 
 def _log(msg: str) -> None:
@@ -68,35 +69,6 @@ async def _run(agent, scope: str) -> dict:
     return await agent.run_full()
 
 
-def _acquire_lock(lock_path: Path) -> bool:
-    """Return True if we grabbed the lock, False if another runner holds it.
-
-    Uses PID-based locking (no fcntl needed, works on stale locks too).
-    If the lock PID is alive, back off. Otherwise take over.
-    """
-    try:
-        if lock_path.exists():
-            try:
-                old_pid = int(lock_path.read_text(encoding="utf-8").strip())
-                os.kill(old_pid, 0)  # throws if pid not alive
-                return False
-            except (ValueError, ProcessLookupError, PermissionError):
-                # stale lock — overwrite
-                pass
-        lock_path.write_text(str(os.getpid()), encoding="utf-8")
-        return True
-    except Exception:
-        return True  # fail open — better to run than deadlock
-
-
-def _release_lock(lock_path: Path) -> None:
-    try:
-        if lock_path.exists() and lock_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
-            lock_path.unlink()
-    except Exception:
-        pass
-
-
 def _debounce(trigger_path: Path, debounce_seconds: float) -> None:
     """Sleep, re-checking the trigger mtime so bursts of saves coalesce."""
     if not trigger_path.exists() or debounce_seconds <= 0:
@@ -131,12 +103,17 @@ def main() -> int:
         _log(f"db not found at {db_path}")
         return 1
 
-    # Lock against concurrent runners (watchpath can re-fire while we work).
+    # Keep the inode so concurrent runners always lock the same file.
     lock_path = memory_dir / ".reflect.lock"
-    if not _acquire_lock(lock_path):
-        _log(f"another runner holds {lock_path} — exiting")
-        return 0
+    with FileLock(lock_path) as lock:
+        if not lock.try_acquire():
+            _log(f"another runner holds {lock_path} — exiting")
+            return 0
+        return _run_locked(db_path, scope_override, debounce_seconds)
 
+
+def _run_locked(db_path: Path, scope_override: str, debounce_seconds: float) -> int:
+    memory_dir = db_path.parent
     # Debounce: wait for save bursts to settle before draining.
     trigger_path = memory_dir / ".reflect-pending"
     if trigger_path.exists() and debounce_seconds > 0:
@@ -190,7 +167,6 @@ def main() -> int:
     db.close()
     _run_embedding_backfill(store)
     _run_consolidation_sweep(db_path, embedder)
-    _release_lock(lock_path)
     return 0
 
 

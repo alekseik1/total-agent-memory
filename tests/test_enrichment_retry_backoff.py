@@ -5,14 +5,17 @@ from __future__ import annotations
 import sqlite3
 import sys
 import urllib.error
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 import enrichment_worker as ew  # noqa: E402
+from base_schema import apply_full_schema  # noqa: E402
 from llm_provider import ProviderUnavailable  # noqa: E402
 
 OUTAGE_SEC = 2.0
@@ -54,6 +57,49 @@ def _enqueue(db) -> int:
 
 def _row(db):
     return db.execute("SELECT * FROM enrichment_queue").fetchone()
+
+
+@pytest.mark.parametrize("failed_write", [False, True])
+def test_entity_embedding_allows_other_writers(tmp_path, monkeypatch, failed_write):
+    import quality_gate
+
+    monkeypatch.setenv("MEMORY_ENTITY_DEDUP_ENABLED", "true")
+    monkeypatch.setenv("MEMORY_ENTITY_DEDUP_TYPES", "technology")
+    monkeypatch.setenv("MEMORY_CONTRADICTION_DETECT_ENABLED", "false")
+    monkeypatch.setenv("MEMORY_ATOMIC_FACTS_ENABLED", "false")
+    path = tmp_path / "memory.db"
+    with closing(sqlite3.connect(path)) as worker, closing(sqlite3.connect(path, timeout=0.1)) as writer:
+        worker.row_factory = sqlite3.Row
+        worker.execute("PRAGMA journal_mode=WAL")
+        apply_full_schema(worker)
+        worker.execute("INSERT INTO knowledge (id, session_id, type, content, created_at) "
+                       "VALUES (1, 's', 'fact', 'payload', ?)", (ew._now(),))
+        worker.execute("INSERT INTO graph_nodes (id, name, type) VALUES ('1', 'SQLite', 'technology')")
+        if failed_write:
+            worker.executescript("""
+                CREATE TRIGGER reject_drop AFTER UPDATE OF status ON knowledge
+                BEGIN SELECT RAISE(FAIL, 'quality drop rejected'); END;
+            """)
+        ew.enqueue(worker, knowledge_id=1, session_id="s", project="p", ktype="fact",
+                   content_snapshot="payload", tags_snapshot=["sqlite3"])
+        score = quality_gate.QualityScore("drop", 0.0, 0.0, 0.0, 0.0, "test", 0.5)
+        monkeypatch.setattr(quality_gate, "score_quality", lambda *a, **kw: score)
+        probe = []
+
+        def embed(_texts):
+            try:
+                writer.execute("BEGIN IMMEDIATE")
+                writer.rollback()
+                probe.append(None)
+            except sqlite3.OperationalError as error:
+                probe.append(str(error))
+            return []
+
+        counts = ew.run_pending(worker, store=SimpleNamespace(embed=embed))
+        assert probe == [None]
+        assert counts["retried" if failed_write else "done"] == 1
+        expected = "active" if failed_write else "quality_dropped"
+        assert worker.execute("SELECT status FROM knowledge WHERE id=1").fetchone()[0] == expected
 
 
 def test_failure_is_parked_behind_backoff_not_retried_next_tick(db, monkeypatch):
