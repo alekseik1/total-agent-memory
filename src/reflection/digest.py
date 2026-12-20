@@ -363,10 +363,10 @@ class DigestPhase:
                         """UPDATE knowledge SET status = 'archived'
                            WHERE id = ? AND status = 'active'
                              AND type IS ? AND confidence IS ? AND source IS ?
-                             AND created_at IS ? AND recall_count IS ?
+                             AND created_at IS ? AND last_confirmed IS ? AND recall_count IS ?
                              AND last_recalled IS ? AND tags IS ?""",
                         (row["id"], row["type"], row["confidence"], row["source"],
-                         row["created_at"], row["recall_count"], row["last_recalled"], row["tags"]),
+                         row["created_at"], row["last_confirmed"], row["recall_count"], row["last_recalled"], row["tags"]),
                     )
                     result["archived"] += cur.rowcount
                     result["kept"] += 1 - cur.rowcount
