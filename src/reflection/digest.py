@@ -98,6 +98,7 @@ class DigestPhase:
     """Phase 1: Clean up, deduplicate, decay, resolve contradictions."""
 
     DECAY_HALF_LIFE = 90  # days
+    _WRITE_BATCH_SIZE = 50
 
     # Knowledge types that should NEVER decay
     IMMORTAL_TYPES = frozenset({"rule", "prohibition", "convention"})
@@ -182,20 +183,20 @@ class DigestPhase:
             key = (row["project"] or "general", row["type"])
             groups.setdefault(key, []).append(dict(row))
 
-        # All comparisons run before the first UPDATE: sqlite3 opens the write
-        # transaction there and holds the lock until commit.
-        group_pairs = [
-            (group_rows, self._duplicate_pairs(group_rows, threshold))
+        # Plan every pair before taking the writer lock.
+        pairs = [
+            (group_rows[keep_idx], group_rows[remove_idx])
             for group_rows in groups.values()
+            for keep_idx, remove_idx in self._duplicate_pairs(group_rows, threshold)
         ]
         merged = 0
-        for group_rows, pairs in group_pairs:
-            for keep_idx, remove_idx in pairs:
-                if self._supersede_duplicate(group_rows[keep_idx], group_rows[remove_idx]):
-                    merged += 1
-
-        if any(pairs for _, pairs in group_pairs):
-            self.db.commit()  # skipped pairs still opened a write transaction
+        for start in range(0, len(pairs), self._WRITE_BATCH_SIZE):
+            with self.db:
+                if not self.db.in_transaction:
+                    self.db.execute("BEGIN")
+                for keep, remove in pairs[start:start + self._WRITE_BATCH_SIZE]:
+                    if self._supersede_duplicate(keep, remove):
+                        merged += 1
         if merged > 0:
             LOG(f"Merged {merged} duplicate knowledge records")
 
@@ -292,9 +293,9 @@ class DigestPhase:
                WHERE status = 'active'"""
         ).fetchall()
 
+        archive_plan = []
         for row in rows:
             result["checked"] += 1
-            kid = row["id"]
             ktype = row["type"]
             confidence = row["confidence"] or 1.0
 
@@ -348,13 +349,27 @@ class DigestPhase:
                 archive_threshold = 0.10  # episodes can live longer
 
             if adjusted_score < archive_threshold:
-                self.db.execute(
-                    "UPDATE knowledge SET status = 'archived' WHERE id = ?",
-                    (kid,),
-                )
-                result["archived"] += 1
+                archive_plan.append(row)
             else:
                 result["kept"] += 1
+
+        for start in range(0, len(archive_plan), self._WRITE_BATCH_SIZE):
+            with self.db:
+                if not self.db.in_transaction:
+                    self.db.execute("BEGIN")
+                for row in archive_plan[start:start + self._WRITE_BATCH_SIZE]:
+                    # Skip rows superseded or touched since scoring.
+                    cur = self.db.execute(
+                        """UPDATE knowledge SET status = 'archived'
+                           WHERE id = ? AND status = 'active'
+                             AND type IS ? AND confidence IS ? AND source IS ?
+                             AND created_at IS ? AND recall_count IS ?
+                             AND last_recalled IS ? AND tags IS ?""",
+                        (row["id"], row["type"], row["confidence"], row["source"],
+                         row["created_at"], row["recall_count"], row["last_recalled"], row["tags"]),
+                    )
+                    result["archived"] += cur.rowcount
+                    result["kept"] += 1 - cur.rowcount
 
         # Process episodes separately
         episode_rows = self.db.execute(
@@ -389,7 +404,6 @@ class DigestPhase:
                 result["kept"] += 1
 
         if result["archived"] > 0:
-            self.db.commit()
             LOG(f"Decay: archived {result['archived']} of {result['checked']} records")
 
         return result
