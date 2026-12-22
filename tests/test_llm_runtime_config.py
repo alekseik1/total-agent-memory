@@ -3,6 +3,13 @@ from __future__ import annotations
 import json
 import sqlite3
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _reset_ollama_backoff(monkeypatch):
+    monkeypatch.setattr("ingestion.extractor._ollama_retry_at", 0.0)
+
 
 def test_extractor_uses_configured_timeout_and_max_predict(monkeypatch):
     from ingestion.extractor import ConceptExtractor

@@ -10,7 +10,9 @@ import json
 import sqlite3
 import sys
 import urllib.error
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -79,6 +81,7 @@ def _clean_provider_env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     # Force the LLM gate open so has_llm() doesn't short-circuit.
     monkeypatch.setenv("MEMORY_LLM_ENABLED", "force")
+    monkeypatch.setattr("ingestion.extractor._ollama_retry_at", 0.0)
     _reset_provider_caches()
     yield
     _reset_provider_caches()
@@ -146,6 +149,42 @@ def test_extractor_defaults_to_ollama(monkeypatch):
         assert "num_predict" in sink["body"]["options"]
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "expected_requests"),
+    [(599, 1), (600, 2)],
+    ids=["silent-during-backoff", "retry-at-expiry"],
+)
+def test_extractor_ollama_backoff(monkeypatch, capsys, elapsed, expected_requests):
+    import ingestion.extractor as extractor_mod
+
+    now = 1000.0
+    requests = []
+
+    def refuse(req, timeout):
+        requests.append(req.full_url)
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(extractor_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(extractor_mod.urllib.request, "urlopen", refuse)
+
+    keys = ("concepts", "capabilities", "composable_with", "entities", "relations", "key_patterns")
+    empty = {key: [] for key in keys}
+    with closing(sqlite3.connect(":memory:")) as db:
+        ex = extractor_mod.ConceptExtractor(db)
+        assert ex.extract_deep("first item") == empty
+        assert requests == ["http://localhost:11434/api/generate"]
+        first_log = capsys.readouterr().err.splitlines()
+
+        now += elapsed
+        assert ex.extract_deep("second item") == empty
+        assert requests == ["http://localhost:11434/api/generate"] * expected_requests
+        assert capsys.readouterr().err.splitlines() == first_log * (expected_requests - 1)
+
+    assert len(first_log) == 1
+    assert "http://localhost:11434" in first_log[0]
+    assert "600s" in first_log[0]
 
 
 # ──────────────────────────────────────────────

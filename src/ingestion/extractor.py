@@ -20,13 +20,15 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import config
 from config import get_triple_max_predict, get_triple_timeout_sec
 
 OLLAMA_URL = "http://localhost:11434"
+OLLAMA_BACKOFF_SEC = 600
 LOG = lambda msg: sys.stderr.write(f"[memory-extractor] {msg}\n")
+_ollama_retry_at = 0.0
 
 # Module-level provider cache keyed by phase. Rebuilt on env change only via
 # manual MCP restart (matches current Ollama-probe caching semantics).
@@ -179,6 +181,10 @@ Content:
         if not text:
             return empty
 
+        # Avoid the availability probe when the legacy route is the only choice.
+        if time.monotonic() < _ollama_retry_at and config.get_llm_provider_chain("triple") == ["ollama"]:
+            return empty
+
         # Skip silently if no LLM is configured (no errors, no logs)
         try:
             from config import has_llm
@@ -193,6 +199,8 @@ Content:
 
         prompt = self.EXTRACTION_PROMPT.format(content=truncated)
         raw_response = self._ollama_generate(prompt)
+        if raw_response is False:
+            return empty
         if raw_response is None:
             LOG("Deep extraction failed: no response from Ollama")
             return empty
@@ -427,7 +435,7 @@ Content:
 
         return tokens
 
-    def _ollama_generate(self, prompt: str) -> str | None:
+    def _ollama_generate(self, prompt: str) -> str | Literal[False] | None:
         """Run triple-extraction completion through the configured LLM provider.
 
         Name kept for backward compat with tests that monkeypatch this method.
@@ -438,11 +446,13 @@ Content:
         treats None as "skip this batch"). If the provider is configured but
         unavailable (e.g. missing API key) we degrade to None rather than
         raising, mirroring the old Ollama behavior.
+        Returns False when the legacy Ollama path is in backoff.
 
         When the phase provider resolves to `ollama` we stay on the inlined
         urllib path below so existing monkeypatches on
         `ingestion.extractor.urllib.request.urlopen` keep working.
         """
+        global _ollama_retry_at
         phase_provider = config.get_phase_provider("triple")
 
         if phase_provider != "ollama":
@@ -471,6 +481,9 @@ Content:
                 return None
 
         # Legacy Ollama path — preserves behavior on backward-compat default.
+        if time.monotonic() < _ollama_retry_at:
+            return False
+
         payload = json.dumps(
             {
                 "model": self.OLLAMA_MODEL,
@@ -494,9 +507,15 @@ Content:
             with urllib.request.urlopen(req, timeout=get_triple_timeout_sec()) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 return data.get("response", "")
-        except urllib.error.URLError as exc:
+        except urllib.error.HTTPError as exc:
             LOG(f"Ollama request failed: {exc}")
             return None
+        except urllib.error.URLError as exc:
+            now = time.monotonic()
+            if now >= _ollama_retry_at:
+                _ollama_retry_at = now + OLLAMA_BACKOFF_SEC
+                LOG(f"Ollama request to {OLLAMA_URL} failed: {exc}. Backing off for {OLLAMA_BACKOFF_SEC}s")
+            return False
         except (json.JSONDecodeError, OSError) as exc:
             LOG(f"Ollama response error: {exc}")
             return None
