@@ -640,9 +640,11 @@ def test_rule_listings_expose_the_auto_counters(mem):
         report = store.analyze_patterns(view="rule_effectiveness")
     finally:
         store.db.close()
-    for rows in (listed, context, ranked):
+    row = next(r for r in listed if r["id"] == sudo)
+    assert (row["auto_success_count"], row["auto_fail_count"]) == (0, 1)
+    for rows in (context, ranked):
         row = next(r for r in rows if r["id"] == sudo)
-        assert (row["auto_success_count"], row["auto_fail_count"]) == (0, 1)
+        assert not {"auto_success_count", "auto_fail_count"} & row.keys()
     stats = next(r for r in report["rule_effectiveness"]["rules"] if r["id"] == sudo)
     assert stats["auto_fail_count"] == 1
 

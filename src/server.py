@@ -3458,6 +3458,7 @@ class Store:
         if limit is not None and limit < 0:
             return {"error": f"limit must be >= 0, got {limit}"}
 
+        rule_fields = ("id", "priority", "category", "scope", "tags", "content")
         if query is not None and str(query).strip():
             surfacer = RuleSurfacer(self.db)
             ranked = surfacer.rank_rules(str(query), project, categories=categories,
@@ -3481,7 +3482,8 @@ class Store:
                 # _record_surface already bumped shown_count.
                 self._mark_rules_shown([s.rule_id for s in surfaces], utc_now(), bump_shown=False)
             result = {"rules_count": len(surfaces), "total_matched": len(ranked),
-                      "rules": [surface.to_dict() for surface in surfaces],
+                      "rules": [{**{field: surface.rule[field] for field in rule_fields},
+                                 "surface_id": surface.surface_id} for surface in surfaces],
                       "pinned_rule_ids": [item.rule_id for item in pinned
                                           if item.rule_id in selected_ids],
                       "ranking": surfaces[0].ranking if surfaces else "lexical"}
@@ -3536,7 +3538,8 @@ class Store:
 
         if rows:
             self._mark_rules_shown([r["id"] for r in rows], utc_now())
-        result = {"rules_count": len(rows), "total_matched": total_matched, "rules": rows}
+        result = {"rules_count": len(rows), "total_matched": total_matched,
+                  "rules": [{field: row[field] for field in rule_fields} for row in rows]}
         if omitted:
             # Index entries are NOT counted as shown: only rules whose full text
             # reached the agent count, otherwise the effectiveness report would

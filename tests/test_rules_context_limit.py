@@ -90,6 +90,24 @@ def _add_rule(store, content, project="myproj", scope=None,
     return cur.lastrowid
 
 
+@pytest.mark.parametrize("query", [None, "pytest"], ids=["unranked", "ranked"])
+def test_rules_context_projects_rule_fields(store, query):
+    low = _add_rule(store, "Run pytest for docs", priority=4)
+    high = _add_rule(store, "Run pytest for builds", priority=6, tags=["testing"])
+    unrelated = _add_rule(store, "Write release notes", priority=8)
+    ids = [high, low] if query else [unrelated, high, low]
+    fields = ("id", "priority", "category", "scope", "tags", "content")
+    expected = [store.q1(
+        "SELECT id, priority, category, scope, tags, content FROM rules WHERE id=?", (rid,)
+    ) for rid in ids]
+
+    rules = store.get_rules_for_context(project="myproj", query=query, limit=3)["rules"]
+
+    assert [{key: rule[key] for key in fields} for rule in rules] == expected
+    allowed = set(fields) | ({"surface_id"} if query else set())
+    assert all(rule.keys() == allowed for rule in rules)
+
+
 def test_no_cap_returns_all_25_active_rules(store):
     """25 active rules seeded → all 25 returned (no silent cap)."""
     for i in range(25):
