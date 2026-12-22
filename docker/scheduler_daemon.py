@@ -7,11 +7,11 @@ so a single container has the same maintenance behaviour out of the box.
 
 Jobs:
   orphan_backfill — every 6h  (00:00, 06:00, 12:00, 18:00 by default)
+  prune_state     — every 6h on the orphan_backfill schedule
   check_updates   — weekly on Sunday 03:00
 
 No external scheduling deps — just `time.sleep` against ``datetime.now()``.
-Each job runs as a short-lived subprocess so a hang in one tool doesn't
-wedge the others.
+External tools run in subprocesses with timeouts.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from typing import Callable
 
 PY = sys.executable
 SRC = os.environ.get("CLAUDE_TOTAL_MEMORY_SRC", "/app/src")
+PRUNE_STATE_LIMIT = 20_000
 
 
 def _log(msg: str) -> None:
@@ -53,6 +54,18 @@ def _job_orphan_backfill() -> None:
         _log(f"skip orphan_backfill — {runner} missing")
         return
     _run([PY, runner, "--min-mentions=1", "--limit=500", "--trigger-now"])
+
+
+def _job_prune_state() -> None:
+    if SRC not in sys.path:
+        sys.path.insert(0, SRC)
+    from ambient.state import CLAIM_PREFIX, CLAIM_SUFFIX, STATE_MAX_AGE_DAYS, STATE_SUBDIR, prune_states
+    from paths import memory_dir
+
+    root = memory_dir()
+    removed = prune_states(root, max_age_days=STATE_MAX_AGE_DAYS, limit=PRUNE_STATE_LIMIT)
+    remaining = sum(1 for _ in (root / STATE_SUBDIR).glob(f"{CLAIM_PREFIX}*{CLAIM_SUFFIX}"))
+    _log(f"prune_state removed={removed} remaining_claims={remaining}")
 
 
 def _job_check_updates() -> None:
@@ -92,6 +105,7 @@ def _next_weekly_sunday(now: datetime) -> datetime:
 
 JOBS = [
     Job("orphan_backfill", _job_orphan_backfill, _next_orphan),
+    Job("prune_state", _job_prune_state, _next_orphan),
     Job("check_updates", _job_check_updates, _next_weekly_sunday),
 ]
 

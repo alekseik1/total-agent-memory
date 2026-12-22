@@ -21,6 +21,7 @@ import os
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
@@ -129,12 +130,18 @@ def claim_tool_use(memory_dir: Path, session_id: str, tool_use_id: str) -> bool:
     return True
 
 
-def prune_states(memory_dir: Path, max_age_days: int = STATE_MAX_AGE_DAYS, now: float | None = None) -> int:
-    """Remove ambient state files untouched for ``max_age_days``; returns how many."""
+def prune_states(
+    memory_dir: Path, max_age_days: int = STATE_MAX_AGE_DAYS, now: float | None = None,
+    *, limit: int | None = None,
+) -> int:
+    """Remove expired ambient state files up to the optional limit and return the count."""
     cutoff = (time.time() if now is None else now) - max_age_days * SECONDS_PER_DAY
     removed = 0
     state_dir = Path(memory_dir) / STATE_SUBDIR
-    for path in [*state_dir.glob(f"{STATE_PREFIX}*.json"), *state_dir.glob(f"{CLAIM_PREFIX}*{CLAIM_SUFFIX}")]:
+    paths = chain(state_dir.glob(f"{STATE_PREFIX}*.json"), state_dir.glob(f"{CLAIM_PREFIX}*{CLAIM_SUFFIX}"))
+    for path in paths:
+        if limit is not None and removed >= limit:
+            break
         try:
             if path.stat().st_mtime < cutoff:
                 path.unlink()

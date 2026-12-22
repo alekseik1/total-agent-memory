@@ -321,6 +321,30 @@ def test_session_state_round_trip_caps_and_pruning(tmp_path):
     assert prune_states(tmp_path) == 1
 
 
+def test_prune_states_limits_expired_files(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    old_files = [
+        state_dir / "ambient-old.json",
+        state_dir / "ambient-tooluse-old-1.claim",
+        state_dir / "ambient-tooluse-old-2.claim",
+    ]
+    fresh = state_dir / "ambient-tooluse-fresh.claim"
+    for path in [*old_files, fresh]:
+        path.touch()
+    for path in old_files:
+        os.utime(path, (0, 0))
+    now = 8 * 86_400
+    fresh_mtime = now - 6 * 86_400
+    os.utime(fresh, (fresh_mtime, fresh_mtime))
+
+    assert prune_states(tmp_path, now=now, limit=2) == 2
+    assert sum(path.exists() for path in old_files) == 1
+    assert fresh.exists()
+    assert prune_states(tmp_path, now=now, limit=2) == 1
+    assert fresh.exists()
+
+
 # ── prompt context ─────────────────────────────────────────────────────────
 
 
