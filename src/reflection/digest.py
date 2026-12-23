@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from text_equivalence import TOKEN_RE, same_values
+from text_equivalence import TOKEN_RE, value_signature
 
 LOG = lambda msg: sys.stderr.write(f"[memory-reflection] {msg}\n")
 
@@ -82,12 +82,18 @@ def _blocked_candidates(indices: list[int], tokens: dict[int, frozenset[str]]) -
     return candidates
 
 
-def _is_duplicate(content_a: str, content_b: str, threshold: float) -> bool:
+def _is_duplicate(
+    content_a: str,
+    content_b: str,
+    sig_a: tuple[frozenset[str], int],
+    sig_b: tuple[frozenset[str], int],
+    threshold: float,
+) -> bool:
     """True when two texts say the same thing: similar wording, identical values and polarity."""
     len_a, len_b = len(content_a), len(content_b)
     if len_a == 0 or len_b == 0 or min(len_a, len_b) / max(len_a, len_b) < MIN_LENGTH_RATIO:
         return False
-    if not same_values(content_a, content_b):
+    if sig_a != sig_b:
         return False
     return SequenceMatcher(
         None, content_a[:MAX_COMPARE_CHARS], content_b[:MAX_COMPARE_CHARS]
@@ -227,6 +233,7 @@ class DigestPhase:
                 distinct.append(idx)
 
         tokens = {idx: frozenset(_TOKEN_RE.findall(group_rows[idx]["content"].lower())) for idx in distinct}
+        signatures = {idx: value_signature(group_rows[idx]["content"]) for idx in distinct}
         candidates = _blocked_candidates([i for i in distinct if tokens[i]], tokens)
         for idx in sorted(candidates):
             if idx in removed:
@@ -234,7 +241,10 @@ class DigestPhase:
             for other in sorted(candidates[idx]):
                 if other in removed or other <= idx:
                     continue
-                if _is_duplicate(group_rows[idx]["content"], group_rows[other]["content"], threshold):
+                if _is_duplicate(
+                    group_rows[idx]["content"], group_rows[other]["content"],
+                    signatures[idx], signatures[other], threshold,
+                ):
                     pairs.append((idx, other))
                     removed.add(other)
         return pairs

@@ -141,6 +141,27 @@ def test_blocking_avoids_all_pairs_comparison(db, monkeypatch):
     assert calls["n"] < BULK_ROWS * 5  # all-pairs would be ~18 million
 
 
+def test_value_signature_is_computed_once_per_record(db, monkeypatch):
+    row_count = 300
+    for row_id in range(row_count):
+        # Each region is indexed and produces all pairs among its 75 rows.
+        region = ("east", "west", "north", "south")[row_id % 4]
+        _add(db, row_id, f"Production API rate limit in the {region} region is {100 + row_id} requests per minute",
+             "2026-03-01")
+
+    real = digest.value_signature
+    calls = 0
+
+    def counting_signature(content):
+        nonlocal calls
+        calls += 1
+        return real(content)
+
+    monkeypatch.setattr(digest, "value_signature", counting_signature)
+    assert DigestPhase(db).merge_duplicates() == 0
+    assert calls <= row_count
+
+
 def test_near_duplicates_with_one_typo_are_still_found(db):
     _add(db, 1, "The release train leaves every second Tuesday after the QA signoff", "2026-03-02")
     _add(db, 2, "The release train leaves every second Tuesday after the QA sign off", "2026-03-01")
